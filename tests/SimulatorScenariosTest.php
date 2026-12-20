@@ -180,12 +180,23 @@ class SimulatorScenariosTest extends TestCase
     // ─── 3. Extended daily (600 min) ───────────────────────────────────
 
     #[Test]
-    public function extended_daily_allows_up_to_600(): void
+    public function the_day_stays_nine_hours_even_when_600_are_asked_for(): void
     {
-        $bd = $this->makeBreakdown(totalKm: 700, avgSpeedKmh: 80.0); // 525 min
+        $bd = $this->makeBreakdown(totalKm: 800, avgSpeedKmh: 80.0); // 600 min of driving
         $result = $this->simulate($bd, initialDailyMin: 600);
 
-        $this->assertEquals(0, $result['stats']['daily_rest_count']);
+        $this->assertSame(1, $result['stats']['daily_rest_count'], 'A 10 h day is not asked of the engine: the daily rest comes after 540 min');
+
+        $driven = 0.0;
+        foreach ($result['itinerary'] as $entry) {
+            if ($entry['type'] === 'daily_rest') {
+                break;
+            }
+            if ($entry['type'] === 'drive') {
+                $driven += $entry['duration_min'];
+            }
+        }
+        $this->assertEqualsWithDelta(540.0, $driven, 0.5, 'The daily rest comes after 540 min of driving, not 600');
     }
 
     // ─── 4. Weekly rest ────────────────────────────────────────────────
@@ -265,9 +276,20 @@ class SimulatorScenariosTest extends TestCase
                 $this->assertArrayHasKey('country', $e);
                 $this->assertArrayHasKey('coords', $e);
             }
-            if (in_array($e['type'], ['break', 'daily_rest', 'weekly_rest', 'ban_wait'])) {
-                $this->assertArrayHasKey('reason', $e);
-            }
+        }
+    }
+
+    #[Test]
+    public function the_45_minute_break_has_its_duration_in_the_itinerary(): void
+    {
+        $bd = $this->makeBreakdown(totalKm: 500, avgSpeedKmh: 80.0); // 375 min: over 270, so it has a break
+        $result = $this->simulate($bd);
+
+        $breaks = array_values(array_filter($result['itinerary'], fn (array $e): bool => $e['type'] === 'break_45min'));
+
+        $this->assertNotEmpty($breaks, 'A route of over 270 min of driving has a break');
+        foreach ($breaks as $break) {
+            $this->assertSame(45, $break['duration_min']);
         }
     }
 

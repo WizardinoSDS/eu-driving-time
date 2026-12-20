@@ -285,4 +285,47 @@ class SimulatorTest extends TestCase
         $this->assertSame(0, $result['stats']['weekly_rest_count']);
         $this->assertSame('2026-10-07 06:09', $result['eta']->format('Y-m-d H:i'));
     }
+
+    /** The ETD itinerary has the same merged drives as the ETA one on the same route, and the departure does not move. */
+    #[Test]
+    public function etd_merges_consecutive_drives_like_eta(): void
+    {
+        $breakdown = $this->makeBreakdown(100, 297.0, [['country' => 'DE', 'points' => 100]]);
+        $arrival = Carbon::parse('2026-07-13 18:00:00');
+
+        $etd = $this->simulator->simulateEtd($breakdown, $arrival, [], 1);
+        $eta = $this->simulator->simulateEta($breakdown, 1, $arrival->copy()->subHours(10), [], 1);
+
+        $countDrives = fn (array $itinerary): int => count(array_filter($itinerary, fn (array $e): bool => $e['type'] === 'drive'));
+
+        $this->assertSame(2, $countDrives($eta['itinerary']));
+        $this->assertSame($countDrives($eta['itinerary']), $countDrives($etd['itinerary']));
+        $this->assertSame('2026-07-13 12:18:00', $etd['etd']->format('Y-m-d H:i:s'));
+
+        for ($i = 1; $i < count($etd['itinerary']); $i++) {
+            $this->assertTrue(
+                $etd['itinerary'][$i - 1]['end']->equalTo($etd['itinerary'][$i]['start']),
+                'The ETD itinerary must be in chronological order, without gaps'
+            );
+        }
+    }
+
+    /** Driving in two countries is not merged across the border, in the ETD either. */
+    #[Test]
+    public function etd_does_not_merge_drives_across_a_border(): void
+    {
+        $breakdown = $this->makeBreakdown(60, 120.0, [
+            ['country' => 'RO', 'points' => 30],
+            ['country' => 'HU', 'points' => 30],
+        ]);
+
+        $result = $this->simulator->simulateEtd($breakdown, Carbon::parse('2026-07-13 18:00:00'), [], 1);
+        $drives = array_values(array_filter($result['itinerary'], fn (array $e): bool => $e['type'] === 'drive'));
+        $countries = array_column($drives, 'country');
+
+        $this->assertContains('RO', $countries);
+        $this->assertContains('HU', $countries);
+        $this->assertCount(2, $drives);
+        $this->assertSame(['RO', 'HU'], $countries);
+    }
 }

@@ -138,8 +138,8 @@ Stops along the way (loading, unloading, a ramp, a ferry): the clock runs but no
         'after_sequence' => 2,        // the truck stands still after this point
         'minutes' => 90,              // how long
         'type' => 'loading',          // free text: it becomes the 'type' of the itinerary event
-        'stop_id' => 7,               // yours, copied to the event
-        'stop_sequence' => 1,         // order among stops after the same point
+        'stop_id' => 7,               // optional, yours, copied to the event (null when left out)
+        'stop_sequence' => 1,         // optional, order among stops after the same point (null in the event when left out)
         'until' => '2026-03-02T18:00:00+01:00', // optional: do not leave before this time (e.g. a ferry departure)
         'resets_crew' => false,       // optional: the load continues on a fresh crew (limits and weekly clock reset)
         'note' => 'Loading dock 3',   // optional
@@ -149,7 +149,12 @@ Stops along the way (loading, unloading, a ramp, a ferry): the clock runs but no
 
 `until` is parsed with `Carbon::parse()`, so give it an explicit UTC offset; without one it is read in
 PHP's default timezone. A stop whose `minutes` is 540 or more counts as a daily rest and resets the daily
-limits; a stop that only reaches 9 h because `until` stretches it does not.
+limits; a stop that only reaches 9 h because `until` stretches it does not. A stop shorter than 11 h uses up
+one of the three reduced rests of a solo driver, the same as `DriverState::afterStay()`; a stop of 11 h or
+more rests the driver without using one, and a stop as long as the weekly rest gives them all back.
+
+A stop that carries the clock across the weekly deadline is followed by exactly one weekly rest (with `resets_crew`
+the weekly clock restarts instead, so none is due).
 
 ### Result
 
@@ -157,7 +162,9 @@ limits; a stop that only reaches 9 h because `until` stretches it does not.
 input timezone), `duration_min` and `coords` (`['lat' => ..., 'lng' => ...]`, or `null`; the values are
 `null` when the points have no coordinates). `drive`, `ban_wait` and `smart_daily_rest` events also carry the
 `country`; breaks, daily rests and crew events carry no `country`, while weekly rests and stopovers have
-`country` set to `null`. Some events carry a `note`. Stopover events also carry `stop_id` and `stop_sequence`.
+`country` set to `null`. Some events carry a `note`. Stopover events also carry `stop_id` and `stop_sequence`
+(`null` when the stop did not give them). Consecutive drives in one country are merged into one event, in
+`simulateEtd` too, and a drive shorter than 3 seconds never appears: its time goes into the event beside it.
 
 | `type` | Meaning |
 | --- | --- |
@@ -173,7 +180,8 @@ input timezone), `duration_min` and `coords` (`['lat' => ..., 'lng' => ...]`, or
 
 `$result['stats']` holds `total_driving_min`, `break_count`, `ban_wait_count`, `daily_rest_count`,
 `total_rest_min`, `driver_count`, `final_block_remaining_min` and `final_daily_remaining_min` (both
-simulations); `simulateEta` also adds `crew_change_count` and `weekly_rest_count`.
+simulations); `simulateEta` also adds `crew_change_count` and `weekly_rest_count`. A rest of 24 h or more
+(for example a long driving ban) is counted only in `weekly_rest_count`, not in `daily_rest_count` too.
 
 ### Chaining legs
 

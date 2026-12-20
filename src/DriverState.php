@@ -231,16 +231,39 @@ final class DriverState
      */
     public function afterDailyRest(): self
     {
-        $usesAReduction = $this->driverCount < 2 && $this->dailyRestMinutes() === Simulator::DAILY_REST_REDUCED;
+        return $this->afterRest($this->driverCount < 2 && $this->dailyRestMinutes() === Simulator::DAILY_REST_REDUCED);
+    }
 
-        return self::fromArray(array_merge($this->toArray(), [
-            'reduced_rest_count' => $this->reducedRestCount + ($usesAReduction ? 1 : 0),
-            'block_remaining_min' => (float) Simulator::DRIVING_BLOCK_MIN,
-            'daily_remaining_min' => $this->driverCount >= 2 ? null : (float) Simulator::DAILY_DRIVING_NORMAL,
-            'crew_remaining_min' => $this->driverCount >= 2 ? (float) Simulator::CREW_MAX_DRIVING_MIN : null,
-            'crew_program_until' => null,
-            'ended_on_rest' => true,
-        ]));
+    /**
+     * The state after a daily rest that did or did not use up one of the reductions.
+     */
+    private function afterRest(bool $usesAReduction): self
+    {
+        return $this->restedWith($this->reducedRestCount + ($usesAReduction ? 1 : 0));
+    }
+
+    /**
+     * The rested state with the reduced-rest counter at `$reducedRestCount`: block, day (or the crew's window) full,
+     * crew program cleared, ended on a rest. Everything else is carried as it is, not through {@see toArray()},
+     * which rounds the minutes and writes the deadline as text.
+     */
+    private function restedWith(int $reducedRestCount): self
+    {
+        $isCrew = $this->driverCount >= 2;
+
+        return new self(
+            driverCount: $this->driverCount,
+            blockRemainingMin: (float) Simulator::DRIVING_BLOCK_MIN,
+            dailyRemainingMin: $isCrew ? null : (float) Simulator::DAILY_DRIVING_NORMAL,
+            crewRemainingMin: $isCrew ? (float) Simulator::CREW_MAX_DRIVING_MIN : null,
+            reducedRestCount: $reducedRestCount,
+            weeklyDeadline: $this->weeklyDeadline,
+            weeklyRestMinutes: $this->weeklyRestMinutes,
+            lastLat: $this->lastLat,
+            lastLng: $this->lastLng,
+            endedOnRest: true,
+            crewProgramUntil: null,
+        );
     }
 
     /**
@@ -252,13 +275,16 @@ final class DriverState
      */
     public function afterWeeklyRest(): self
     {
-        return self::fromArray(array_merge($this->afterDailyRest()->toArray(), ['reduced_rest_count' => 0]));
+        return $this->restedWith(0);
     }
 
     /**
      * The state of the driver after standing still for `$stayMin`: rested when the stay is at least the
      * daily rest the simulator would give him ({@see dailyRestMinutes()}), unchanged when it is shorter, and
      * with the reduced rests given back when the stay is a whole weekly rest ({@see afterWeeklyRest()}).
+     *
+     * A stay of a full 11h daily rest or more rests him without using up a reduction: only a stay shorter than
+     * that (9h to just under 11h) counts as a reduced rest.
      *
      * The one rule for "he waited long enough at the gate to have had his night": a planner that chains
      * legs asks it, so the 9h / 11h choice lives in a single place.
@@ -267,7 +293,9 @@ final class DriverState
     {
         return match (true) {
             $stayMin >= $this->weeklyRestMinutes => $this->afterWeeklyRest(),
-            $stayMin >= $this->dailyRestMinutes() => $this->afterDailyRest(),
+            $stayMin >= $this->dailyRestMinutes() => $this->afterRest(
+                $this->driverCount < 2 && $this->dailyRestMinutes() === Simulator::DAILY_REST_REDUCED && $stayMin < Simulator::DAILY_REST_NORMAL,
+            ),
             default => $this,
         };
     }
@@ -278,7 +306,11 @@ final class DriverState
      */
     public function withWeeklyDeadline(CarbonInterface $deadline): self
     {
-        return self::fromArray(array_merge($this->toArray(), ['weekly_deadline' => $deadline->toIso8601String()]));
+        return new self(
+            $this->driverCount, $this->blockRemainingMin, $this->dailyRemainingMin, $this->crewRemainingMin,
+            $this->reducedRestCount, $deadline, $this->weeklyRestMinutes, $this->lastLat, $this->lastLng,
+            $this->endedOnRest, $this->crewProgramUntil,
+        );
     }
 
     /**
@@ -286,9 +318,7 @@ final class DriverState
      */
     public function withWeeklyDeadlineIfMissing(CarbonInterface $deadline): self
     {
-        return $this->weeklyDeadline !== null
-            ? $this
-            : self::fromArray(array_merge($this->toArray(), ['weekly_deadline' => $deadline->toIso8601String()]));
+        return $this->weeklyDeadline !== null ? $this : $this->withWeeklyDeadline($deadline);
     }
 
     /**
@@ -350,10 +380,14 @@ final class DriverState
      */
     public static function fromArray(array $data): self
     {
+        $driverCount = (int) ($data['driver_count'] ?? 1);
+
         return new self(
-            driverCount: (int) ($data['driver_count'] ?? 1),
+            driverCount: $driverCount,
             blockRemainingMin: (float) ($data['block_remaining_min'] ?? Simulator::DRIVING_BLOCK_MIN),
-            dailyRemainingMin: isset($data['daily_remaining_min']) ? (float) $data['daily_remaining_min'] : null,
+            dailyRemainingMin: isset($data['daily_remaining_min'])
+                ? (float) $data['daily_remaining_min']
+                : ($driverCount >= 2 ? null : (float) Simulator::DAILY_DRIVING_NORMAL),
             crewRemainingMin: isset($data['crew_remaining_min']) ? (float) $data['crew_remaining_min'] : null,
             reducedRestCount: (int) ($data['reduced_rest_count'] ?? 0),
             weeklyDeadline: isset($data['weekly_deadline']) && $data['weekly_deadline'] !== null

@@ -182,4 +182,55 @@ class SimulatorBanBoundaryTest extends TestCase
         $this->assertSame([], $this->eventsOfType($result['itinerary'], 'ban_wait'));
         $this->assertSame('2026-07-06 06:00', $result['etd']->format('Y-m-d H:i'));
     }
+
+    /**
+     * @return array<string, list<array{start: Carbon, end: Carbon}>>
+     */
+    private function banFromEightFor(int $minutes): array
+    {
+        $start = Carbon::parse('2026-07-06 08:00');
+
+        return ['DE' => [['start' => $start, 'end' => $start->copy()->addMinutes($minutes)]]];
+    }
+
+    private function reducedRestsAfterBanOf(int $minutes): int
+    {
+        $result = $this->simulator->simulateLeg(
+            $this->evenRoute(2, 300.0),
+            Carbon::parse('2026-07-06 06:00'),
+            DriverState::fresh(1),
+            $this->banFromEightFor($minutes),
+        );
+
+        $this->assertNotEmpty($this->eventsOfType($result->itinerary, 'smart_daily_rest'), implode(', ', $this->describe($result->itinerary)));
+
+        return $result->exitState->reducedRestCount;
+    }
+
+    #[Test]
+    public function an_eleven_hour_ban_does_not_use_a_reduction(): void
+    {
+        $this->assertSame(0, $this->reducedRestsAfterBanOf(660));
+    }
+
+    #[Test]
+    public function a_nine_hour_ban_counts_the_reduction(): void
+    {
+        $this->assertSame(1, $this->reducedRestsAfterBanOf(540));
+    }
+
+    #[Test]
+    public function a_twenty_four_hour_ban_is_only_a_weekly_rest(): void
+    {
+        $result = $this->simulator->simulateEta(
+            $this->evenRoute(2, 300.0),
+            0,
+            Carbon::parse('2026-07-06 06:00'),
+            $this->banFromEightFor(1440),
+        );
+
+        $this->assertCount(1, $this->eventsOfType($result['itinerary'], 'weekly_rest'), implode(', ', $this->describe($result['itinerary'])));
+        $this->assertSame(1, $result['stats']['weekly_rest_count']);
+        $this->assertSame(0, $result['stats']['daily_rest_count']);
+    }
 }
