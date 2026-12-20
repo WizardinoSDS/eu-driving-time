@@ -223,7 +223,7 @@ final class DriverState
 
     /**
      * The state of the same driver after a full daily rest: block, daily driving (or the crew's
-     * 20h and fresh 21h program) back to full.
+     * 18h and fresh 21h program) back to full.
      *
      * The rest is the one the simulator would have chosen ({@see dailyRestMinutes()}), so it is counted
      * the way the simulator counts it: a solo driver's 9h rest uses up one of the three reductions
@@ -355,7 +355,7 @@ final class DriverState
 
     /**
      * The same state with the driving block and the day cut to what a rested driver has at most (4h30 and
-     * 9h; the crew's 20h): a state that came from elsewhere can never promise more than the simulator gives.
+     * 9h; the crew's 18h): a state that came from elsewhere can never promise more than the simulator gives.
      */
     public function cappedToNormal(): self
     {

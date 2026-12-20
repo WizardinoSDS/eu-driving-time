@@ -237,12 +237,12 @@ class SimulatorScenariosTest extends TestCase
     #[Test]
     public function crew_mode_handles_a_long_drive(): void
     {
-        $bd = $this->makeBreakdown(totalKm: 1600, avgSpeedKmh: 80.0); // 1200 min = 20h
+        $bd = $this->makeBreakdown(totalKm: 1440, avgSpeedKmh: 80.0); // 1080 min = 18h
         $result = $this->simulate($bd, driverCount: 2);
 
         $this->assertEquals(2, $result['stats']['driver_count']);
         $journey = $this->journeyMin($result, Carbon::parse('2026-07-13 08:00:00'));
-        $this->assertLessThan(30 * 60, $journey, 'Crew of 2: 20h driving within 30h window');
+        $this->assertLessThan(30 * 60, $journey, 'Crew of 2: 18h driving within 30h window');
     }
 
     // ─── 7. Stats structure ────────────────────────────────────────────
@@ -629,7 +629,7 @@ class SimulatorScenariosTest extends TestCase
     #[Test]
     public function the_crew_drives_what_is_left_to_both_of_them(): void
     {
-        // 2h + 9h left: the crew has 11h of driving today, not 20h.
+        // 2h + 9h left: the crew has 11h of driving today, not 18h.
         $result = $this->sim->simulateEta(
             points: $this->makeBreakdown(totalKm: 1600, avgSpeedKmh: 80.0),
             startSequence: 0,
@@ -652,7 +652,7 @@ class SimulatorScenariosTest extends TestCase
             now: Carbon::parse('2026-07-13 08:00:00'),
             bansByCountry: [],
             driverCount: 2,
-            crewDriveMinutes: 1200,
+            crewDriveMinutes: 1080,
             crewProgramMinutes: 960,
         );
 
@@ -667,7 +667,7 @@ class SimulatorScenariosTest extends TestCase
     #[Test]
     public function a_ramp_on_the_way_consumes_the_crew_program(): void
     {
-        // 5h of unloading leaves 16h, not 20h, of driving.
+        // 5h of unloading leaves 16h, not 18h, of driving.
         $result = $this->sim->simulateEta(
             points: $this->makeBreakdown(totalKm: 1600, avgSpeedKmh: 80.0),
             startSequence: 0,
@@ -702,9 +702,9 @@ class SimulatorScenariosTest extends TestCase
     }
 
     #[Test]
-    public function without_crew_figures_a_20h_drive_stays_as_it_was(): void
+    public function without_crew_figures_an_18h_drive_stays_as_it_was(): void
     {
-        $result = $this->simulate($this->makeBreakdown(totalKm: 1600, avgSpeedKmh: 80.0), driverCount: 2);
+        $result = $this->simulate($this->makeBreakdown(totalKm: 1440, avgSpeedKmh: 80.0), driverCount: 2);
 
         $this->assertNull($this->firstOfType($result['itinerary'], 'crew_rest'));
     }

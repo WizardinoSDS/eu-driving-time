@@ -389,7 +389,7 @@ class SimulatorLegTest extends TestCase
     public function the_crew_program_carries_from_one_leg_to_the_next(): void
     {
         // Two legs of 9h driving each, with 4h of waiting between them: the driving (18h) fits the
-        // crew's 20h, but the elapsed time (over 22h) passes the 21h program. The program carries
+        // crew's 18h cap, but the elapsed time (over 22h) passes the 21h program. The program carries
         // from one leg to the next, so the second leg has a crew rest; each leg used to start from zero.
         $now = Carbon::parse('2026-07-13 08:00:00');
         $leg = fn (): array => $this->makeBreakdown(totalPoints: 200, totalKm: 720.0, totalMin: 540.0);
@@ -450,7 +450,7 @@ class SimulatorLegTest extends TestCase
 
         $crew = DriverState::resuming(2, 30.0, crewRemainingMin: 100.0, crewProgramUntil: 123)->afterDailyRest();
 
-        $this->assertSame(1200.0, $crew->crewRemainingMin);
+        $this->assertSame(1080.0, $crew->crewRemainingMin);
         $this->assertNull($crew->crewProgramUntil);
         $this->assertSame(0, $crew->reducedRestCount, 'a crew does not count reductions');
     }

@@ -47,7 +47,7 @@ class Simulator
 
     public const CREW_WINDOW_H = 30;
 
-    public const CREW_MAX_DRIVING_MIN = 1200;   // 20h max driving in a 30h window
+    public const CREW_MAX_DRIVING_MIN = 1080;   // 18h max driving in a 30h window
 
     /**
      * The crew program: 21h out of 30, counted from the end of the rest. Everything the crew spends
@@ -524,32 +524,7 @@ class Simulator
                         continue;
                     }
 
-                    if ($driverCount < 2 && $state['blockRemaining'] < 0.0001) {
-                        // If daily limit is also nearly exhausted, skip redundant 45min break → go straight to daily rest
-                        if ($state['dailyRemaining'] < 15.0) {
-                            $restMin = $this->dailyRestMinutes($state);
-                            // If weekly deadline falls within this rest window, go directly to weekly rest
-                            if ($clock->copy()->addMinutes($restMin)->greaterThanOrEqualTo($weeklyDeadline)) {
-                                $clock = $this->weeklyRestNow($clock, $weeklyDeadline, $weeklyRestMinutes, $itinerary, $state, $driverCount);
-
-                                continue;
-                            }
-                            $clock = $this->insertBreak('fwd', $clock, $restMin, 'daily_rest', $itinerary, $state);
-                            $state['blockRemaining'] = self::DRIVING_BLOCK_MIN;
-                            $state['dailyRemaining'] = self::DAILY_DRIVING_NORMAL;
-                            $state['breakCount']++;
-                            $state['dailyRestCount']++;
-                            $state['totalRestMin'] += $restMin;
-
-                            continue;
-                        }
-                        $clock = $this->insertBreak('fwd', $clock, self::BREAK_45_MIN, 'break_45min', $itinerary, $state);
-                        $state['blockRemaining'] = self::DRIVING_BLOCK_MIN;
-                        $state['breakCount']++;
-                        $state['totalRestMin'] += self::BREAK_45_MIN;
-
-                        continue;
-                    }
+                    // The day is used up: the daily rest comes before the block, with the same 9h / 11h choice.
                     if ($driverCount < 2 && $state['dailyRemaining'] < 0.0001) {
                         $restMin = $this->dailyRestMinutes($state);
                         // If weekly deadline falls within this rest window, go directly to weekly rest
@@ -564,6 +539,14 @@ class Simulator
                         $state['breakCount']++;
                         $state['dailyRestCount']++;
                         $state['totalRestMin'] += $restMin;
+
+                        continue;
+                    }
+                    if ($driverCount < 2 && $state['blockRemaining'] < 0.0001) {
+                        $clock = $this->insertBreak('fwd', $clock, self::BREAK_45_MIN, 'break_45min', $itinerary, $state);
+                        $state['blockRemaining'] = self::DRIVING_BLOCK_MIN;
+                        $state['breakCount']++;
+                        $state['totalRestMin'] += self::BREAK_45_MIN;
 
                         continue;
                     }
@@ -831,8 +814,8 @@ class Simulator
 
                 // If a tachograph limit stops us from driving, handle it
                 if ($maxChunk < 0.0001 && $toDrive > 0.0001) {
-                    // Crew out of program: the 9h rest, as before ({@see crewProgramLeftBackwards()}).
-                    if ($driverCount >= 2 && $programLeft < 0.0001) {
+                    // Crew out of driving time or out of program: the 9h rest comes before the swap, as in the forward walk ({@see crewProgramLeftBackwards()}).
+                    if ($driverCount >= 2 && ($state['crewRemaining'] < 0.0001 || $programLeft < 0.0001)) {
                         $restMin = self::DAILY_REST_REDUCED;
                         $clock = $this->insertBreak('bwd', $clock, $restMin, 'crew_rest', $itinerary, $state);
                         $this->resetTachographLimits($state, $driverCount);
@@ -853,26 +836,7 @@ class Simulator
                         continue;
                     }
 
-                    if ($driverCount < 2 && $state['blockRemaining'] < 0.0001) {
-                        // If daily limit is also nearly exhausted, skip redundant 45min break → go straight to daily rest
-                        if ($state['dailyRemaining'] < 15.0) {
-                            $restMin = $this->dailyRestMinutes($state);
-                            $clock = $this->insertBreak('bwd', $clock, $restMin, 'daily_rest', $itinerary, $state);
-                            $state['blockRemaining'] = self::DRIVING_BLOCK_MIN;
-                            $state['dailyRemaining'] = self::DAILY_DRIVING_NORMAL;
-                            $state['breakCount']++;
-                            $state['dailyRestCount']++;
-                            $state['totalRestMin'] += $restMin;
-
-                            continue;
-                        }
-                        $clock = $this->insertBreak('bwd', $clock, self::BREAK_45_MIN, 'break_45min', $itinerary, $state);
-                        $state['blockRemaining'] = self::DRIVING_BLOCK_MIN;
-                        $state['breakCount']++;
-                        $state['totalRestMin'] += self::BREAK_45_MIN;
-
-                        continue;
-                    }
+                    // The day is used up: the daily rest, the mirror of the branch in {@see runForward()}.
                     if ($driverCount < 2 && $state['dailyRemaining'] < 0.0001) {
                         $restMin = $this->dailyRestMinutes($state);
                         $clock = $this->insertBreak('bwd', $clock, $restMin, 'daily_rest', $itinerary, $state);
@@ -884,14 +848,11 @@ class Simulator
 
                         continue;
                     }
-                    if ($driverCount >= 2 && $state['crewRemaining'] < 0.0001) {
-                        $restMin = self::DAILY_REST_REDUCED;
-                        $clock = $this->insertBreak('bwd', $clock, $restMin, 'crew_rest', $itinerary, $state);
-                        $state['crewRemaining'] = self::CREW_MAX_DRIVING_MIN;
+                    if ($driverCount < 2 && $state['blockRemaining'] < 0.0001) {
+                        $clock = $this->insertBreak('bwd', $clock, self::BREAK_45_MIN, 'break_45min', $itinerary, $state);
                         $state['blockRemaining'] = self::DRIVING_BLOCK_MIN;
-                        $state['crewDutyEnd'] = null;
                         $state['breakCount']++;
-                        $state['totalRestMin'] += $restMin;
+                        $state['totalRestMin'] += self::BREAK_45_MIN;
 
                         continue;
                     }

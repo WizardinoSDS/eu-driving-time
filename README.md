@@ -197,13 +197,13 @@ convert to and from arrays with `toArray()` and `fromArray()`.
 | --- | --- |
 | Continuous driving block | 4 h 30 (270 min) |
 | Break after a block | 45 min |
-| Daily driving | 9 h (540 min). The 10 h extended day allowed by the regulation (twice a week) is not applied: days are planned at 9 h |
+| Daily driving | 9 h (540 min), driven to the last minute: the daily rest does not come for the last 15 minutes. The 10 h extended day allowed by the regulation (twice a week) is not applied: days are planned at 9 h |
 | Daily rest | 11 h normal, 9 h reduced, at most 3 reduced rests between weekly rests |
 | Weekly rest | 45 h (2700 min) by default; pass `weeklyRestMinutes: 1440` for a reduced 24 h rest |
 | Weekly rest due | at the latest 144 h (6 x 24 h) after the end of the previous one |
 | Ban converted to a daily rest | ban of 8 h or more |
 | Crew, driver swap | 5 min after each 4.5 h block |
-| Crew, driving | 20 h (1200 min) combined per day, then a 9 h rest |
+| Crew, driving | 18 h (1080 min) combined in the 30 h window, then a 9 h rest (rest before the driver swap, in both directions) |
 | Crew, program | 21 h (1260 min) counted from the end of a rest; everything counts, not only driving |
 
 ## What it does not do
