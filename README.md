@@ -1,0 +1,228 @@
+# eu-driving-time
+
+A driving-time simulator for trucks under EU Regulation 561/2006. Give it a route as a list of
+points with driving minutes and countries, and it tells you when the truck arrives (ETA) or when it must
+leave to arrive on time (ETD), with the breaks, daily and weekly rests and national driving bans in between.
+
+Extracted from a production transport management system, where it plans real truck routes.
+
+> **This is a planning simulation, not a compliance or enforcement tool.** It models the rules listed
+> below and nothing else; national rules beyond 561/2006 are not modelled, and its output is no
+> substitute for the tachograph, the regulation or legal advice.
+
+## Install
+
+```bash
+composer require wizardinosds/eu-driving-time
+```
+
+Requires PHP 8.2+ and [`nesbot/carbon`](https://carbon.nesbot.com/) 3.
+
+## Quick start
+
+```php
+use Carbon\Carbon;
+use EuDrivingTime\RoutePoint;
+use EuDrivingTime\Simulator;
+
+$points = [
+    new RoutePoint(1, 0, 'DE', 48.14, 11.58),     // sequence, minutes from previous, country, lat, lng
+    new RoutePoint(2, 300, 'DE', 49.45, 11.08),
+    new RoutePoint(3, 360, 'CZ', 50.08, 14.43),
+    new RoutePoint(4, 240, 'PL', 51.11, 17.03),
+];
+
+$simulator = new Simulator();
+$result = $simulator->simulateEta($points, 1, Carbon::parse('2026-03-02 06:00', 'Europe/Berlin'));
+
+echo $result['eta']->toIso8601String();           // 2026-03-03T07:30:00+01:00
+foreach ($result['itinerary'] as $event) {
+    echo "{$event['type']} {$event['start']->format('D H:i')} -> {$event['end']->format('D H:i')}\n";
+}
+```
+
+The truck drives 4.5 h, takes a 45 min break, drives to the end of its 9 h day, rests 9 h and finishes the
+next morning. Everything is returned in the timezone of the clock you pass in.
+
+### Working backwards: ETD
+
+```php
+$result = $simulator->simulateEtd($points, Carbon::parse('2026-03-04 12:00', 'Europe/Berlin'));
+
+echo $result['etd']->toIso8601String();           // the latest departure that still arrives at noon
+```
+
+`simulateEtd` walks the route in reverse with the same breaks, daily rests and bans. It does not insert
+weekly rests, and it does not take stopovers, a weekly-rest position or a resting driver; use
+`simulateEta` when you need those.
+
+## API
+
+All durations are minutes. Points may be passed in any order: the engine sorts them by `sequence`.
+An empty list of points returns the start time as the ETA and an empty itinerary.
+
+### `RoutePoint`
+
+```php
+new RoutePoint(int $sequence, float $minutesFromPrevious, string $countryCode, ?float $lat = null, ?float $lng = null)
+```
+
+`countryCode` is an ISO 3166-1 alpha-2 code, trimmed and upper-cased (`' de '` becomes `'DE'`).
+Coordinates are optional: without them the simulation still runs, and the itinerary carries `null`
+coordinates. A point without coordinates is treated as *inside* any bounding-box ban, because its position
+is unknown and the ban therefore applies.
+
+### `Simulator::simulateEta()`
+
+```php
+simulateEta(
+    array $points,                         // list<RoutePoint>
+    int $startSequence,                    // points below this sequence are skipped
+    CarbonInterface $now,                  // departure time; the result keeps its timezone
+    array $bansByCountry = [],
+    int $driverCount = 1,                  // 1 = solo, 2 = crew
+    int $initialBlockMinutes = 270,        // driving left in the current 4.5 h block
+    int $initialDailyMinutes = 540,        // driving left today; 0 = the day is used up
+    int $weeklyRestMinutes = 2700,         // length of the weekly rest when one falls due
+    ?CarbonInterface $workWeekStart = null,    // end of the last weekly rest; null = the week starts at $now
+    ?CarbonInterface $restingSince = null,     // when the rest the driver is in right now began
+    array $stopovers = [],
+    ?int $crewDriveMinutes = null,         // crew: combined driving left today
+    ?int $crewProgramMinutes = null,       // crew: what is left of the 21 h program
+): array                                   // ['eta' => ..., 'itinerary' => [...], 'stats' => [...]]
+```
+
+### `Simulator::simulateEtd()`
+
+```php
+simulateEtd(array $points, CarbonInterface $arrival, array $bansByCountry = [], int $driverCount = 1,
+            int $initialBlockMinutes = 270, int $initialDailyMinutes = 540): array
+// ['etd' => ..., 'itinerary' => [...], 'stats' => [...]]
+```
+
+### `$bansByCountry`
+
+Driving bans, keyed by country code (case-insensitive). Each country maps to a list of bans:
+
+```php
+[
+    'DE' => [
+        [
+            'start' => Carbon::parse('2026-03-01 00:00', 'Europe/Berlin'),   // CarbonInterface, required
+            'end'   => Carbon::parse('2026-03-01 22:00', 'Europe/Berlin'),   // CarbonInterface, required
+            'bounding_box' => ['min_lat' => 47.0, 'max_lat' => 55.0, 'min_lng' => 6.0, 'max_lng' => 15.0],  // optional
+            'scope_type' => 'sunday',                                         // optional, carried along, no effect
+        ],
+    ],
+]
+```
+
+Bans may be given in any order and may touch or overlap; the driver waits out each in turn, so consecutive bans produce consecutive `ban_wait` events.
+
+A truck inside a country during `start`..`end` waits for the ban to end. It stops exactly at `start`, however coarse the route points are, and a clock exactly at `end` is already free. The optional `bounding_box`
+limits the ban to a region: a point with coordinates outside the box is not affected (a missing side of the
+box means unbounded). A point without coordinates is treated as inside. The library ships no ban data:
+you supply the bans for the days and countries you care about.
+
+A ban of 8 hours or more is turned into a daily rest (`smart_daily_rest`) by design, because a driver
+stopped that long rests anyway; if the driver has just taken a rest, the ban stays a plain `ban_wait`.
+
+### `$stopovers`
+
+Stops along the way (loading, unloading, a ramp, a ferry): the clock runs but nothing is driven. Only
+`simulateEta` accepts them.
+
+```php
+[
+    [
+        'after_sequence' => 2,        // the truck stands still after this point
+        'minutes' => 90,              // how long
+        'type' => 'loading',          // free text: it becomes the 'type' of the itinerary event
+        'stop_id' => 7,               // yours, copied to the event
+        'stop_sequence' => 1,         // order among stops after the same point
+        'until' => '2026-03-02T18:00:00+01:00', // optional: do not leave before this time (e.g. a ferry departure)
+        'resets_crew' => false,       // optional: the load continues on a fresh crew (limits and weekly clock reset)
+        'note' => 'Loading dock 3',   // optional
+    ],
+]
+```
+
+`until` is parsed with `Carbon::parse()`, so give it an explicit UTC offset; without one it is read in
+PHP's default timezone. A stop whose `minutes` is 540 or more counts as a daily rest and resets the daily
+limits; a stop that only reaches 9 h because `until` stretches it does not.
+
+### Result
+
+`$result['itinerary']` is a list of events in time order. Each has `type`, `start` and `end` (Carbon, in the
+input timezone), `duration_min` and `coords` (`['lat' => ..., 'lng' => ...]`, or `null`; the values are
+`null` when the points have no coordinates). `drive`, `ban_wait` and `smart_daily_rest` events also carry the
+`country`; breaks, daily rests and crew events carry no `country`, while weekly rests and stopovers have
+`country` set to `null`. Some events carry a `note`. Stopover events also carry `stop_id` and `stop_sequence`.
+
+| `type` | Meaning |
+| --- | --- |
+| `drive` | Driving, split at country changes, breaks and rests |
+| `break_45min` | The 45 min break after a 4.5 h block (solo driver) |
+| `daily_rest` | Daily rest: 9 h (reduced) until three have been taken since the last weekly rest, then 11 h |
+| `smart_daily_rest` | A driving ban of 8 h or more absorbed into a daily rest |
+| `ban_wait` | Waiting for a shorter driving ban to end |
+| `weekly_rest` | Weekly rest, when the weekly deadline falls due, or when a driving ban of 24 h or more is absorbed into a rest |
+| `crew_change` | 5 min driver swap after a 4.5 h block (crew) |
+| `crew_rest` | Daily rest of a crew |
+| *your own* | The `type` string of each stopover you passed in |
+
+`$result['stats']` holds `total_driving_min`, `break_count`, `ban_wait_count`, `daily_rest_count`,
+`total_rest_min`, `driver_count`, `final_block_remaining_min` and `final_daily_remaining_min` (both
+simulations); `simulateEta` also adds `crew_change_count` and `weekly_rest_count`.
+
+### Chaining legs
+
+`simulateLeg($points, $departAt, DriverState $entryState, $bansByCountry, $workWeekStart)` simulates one
+leg and returns a `LegResult` (`departure`, `arrival`, `itinerary`, `stats`, `exitState`). Pass its
+`exitState` (a `DriverState`) into the next leg to carry the driver's hours across a multi-leg plan.
+`DriverState::fresh()` starts a rested driver; `DriverState::resuming()` starts a partly used one; states
+convert to and from arrays with `toArray()` and `fromArray()`.
+
+## Rules applied
+
+| Rule | Value |
+| --- | --- |
+| Continuous driving block | 4 h 30 (270 min) |
+| Break after a block | 45 min |
+| Daily driving | 9 h (540 min). The 10 h extended day allowed by the regulation (twice a week) is not applied: days are planned at 9 h |
+| Daily rest | 11 h normal, 9 h reduced, at most 3 reduced rests between weekly rests |
+| Weekly rest | 45 h (2700 min) by default; pass `weeklyRestMinutes: 1440` for a reduced 24 h rest |
+| Weekly rest due | at the latest 144 h (6 x 24 h) after the end of the previous one |
+| Ban converted to a daily rest | ban of 8 h or more |
+| Crew, driver swap | 5 min after each 4.5 h block |
+| Crew, driving | 20 h (1200 min) combined per day, then a 9 h rest |
+| Crew, program | 21 h (1260 min) counted from the end of a rest; everything counts, not only driving |
+
+## What it does not do
+
+- It does not plan a route. You bring the points (from OSRM, HERE, Google, GPS history, ...); see
+  [`examples/osrm.php`](examples/osrm.php) for one way to build them.
+- It does not know driving bans. You bring the bans for your countries and dates.
+- It does not model national rules beyond Regulation 561/2006, working-time law, or the split-break and
+  other options of the regulation that are not listed above.
+- It is not a tachograph and gives no legal guarantee of compliance.
+
+## Example with OSRM
+
+`examples/osrm.php` asks the public OSRM demo router for Bucharest to Cluj-Napoca and prints the ETA and
+itinerary. It needs network access and is not part of the test suite:
+
+```bash
+php examples/osrm.php
+```
+
+## Tests
+
+```bash
+composer install
+vendor/bin/phpunit
+```
+
+## License
+
+MIT, see [LICENSE](LICENSE).

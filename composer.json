@@ -1,0 +1,46 @@
+{
+    "name": "wizardinosds/eu-driving-time",
+    "description": "EU 561/2006 truck driving-time simulator: ETA and ETD with breaks, daily and weekly rests, crew mode and driving bans.",
+    "type": "library",
+    "license": "MIT",
+    "keywords": [
+        "tachograph",
+        "eu-561-2006",
+        "driving-time",
+        "trucking",
+        "logistics",
+        "eta"
+    ],
+    "homepage": "https://github.com/WizardinoSDS/eu-driving-time",
+    "authors": [
+        {
+            "name": "WZD DEV SOLUTIONS SRL"
+        }
+    ],
+    "support": {
+        "issues": "https://github.com/WizardinoSDS/eu-driving-time/issues",
+        "source": "https://github.com/WizardinoSDS/eu-driving-time"
+    },
+    "require": {
+        "php": "^8.2",
+        "nesbot/carbon": "^3.0"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^11.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "EuDrivingTime\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "EuDrivingTime\\Tests\\": "tests/"
+        }
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}

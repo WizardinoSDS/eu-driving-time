@@ -1,0 +1,389 @@
+<?php
+
+namespace EuDrivingTime;
+
+use Carbon\Carbon;
+use Carbon\CarbonInterface;
+
+/**
+ * Immutable tachograph driver-state carried across route legs.
+ *
+ * Captures the forward-affecting EU 561/2006 state a driver ends a leg with,
+ * so the next leg can resume from it (remaining driving block, remaining daily
+ * driving, reduced-rest counter, and the next weekly-rest deadline).
+ *
+ * Carries no planner-specific coupling: any leg planner consumes it the same way.
+ * Cumulative per-leg counters (breaks taken, rest minutes, …) are NOT part of this state; they are reported per leg in {@see LegResult::$stats}
+ * and summed by the caller.
+ */
+final class DriverState
+{
+    /**
+     * @param  int  $driverCount  1 = solo, 2 = crew
+     * @param  float  $blockRemainingMin  Minutes left in the current 4h30 driving block
+     * @param  float|null  $dailyRemainingMin  Minutes left in today's driving (solo only)
+     * @param  float|null  $crewRemainingMin  Minutes left in the 30h crew window (crew only)
+     * @param  int  $reducedRestCount  Reduced (9h) daily rests taken since the last weekly rest
+     * @param  CarbonInterface|null  $weeklyDeadline  Absolute moment the next weekly rest is due
+     * @param  int  $weeklyRestMinutes  Configured weekly-rest duration (45h = 2700 by default)
+     * @param  float|null  $lastLat  Last known latitude (for rest-event coordinates)
+     * @param  float|null  $lastLng  Last known longitude
+     * @param  bool  $endedOnRest  Whether the previous leg ended on a rest (suppresses back-to-back rest conversion of an entry ban)
+     * @param  int|null  $crewProgramUntil  Crew: timestamp at which the 21h program ends; null = from the first move
+     */
+    private function __construct(
+        public readonly int $driverCount,
+        public readonly float $blockRemainingMin,
+        public readonly ?float $dailyRemainingMin,
+        public readonly ?float $crewRemainingMin,
+        public readonly int $reducedRestCount,
+        public readonly ?CarbonInterface $weeklyDeadline,
+        public readonly int $weeklyRestMinutes,
+        public readonly ?float $lastLat,
+        public readonly ?float $lastLng,
+        public readonly bool $endedOnRest = false,
+        public readonly ?int $crewProgramUntil = null,
+    ) {}
+
+    /**
+     * A rested driver at the start of a tour.
+     *
+     * @param  int|null  $remainingDriveMinutes  Cap on both block and daily driving (partial start)
+     * @param  int  $reducedRestCount  Reduced daily rests already taken this week: the next ones are 11h once three are spent
+     */
+    public static function fresh(
+        int $driverCount = 1,
+        ?int $remainingDriveMinutes = null,
+        int $weeklyRestMinutes = 2700,
+        ?CarbonInterface $weeklyDeadline = null,
+        int $reducedRestCount = 0,
+    ): self {
+        $block = $remainingDriveMinutes !== null
+            ? (float) max(1, min($remainingDriveMinutes, Simulator::DRIVING_BLOCK_MIN))
+            : (float) Simulator::DRIVING_BLOCK_MIN;
+        $daily = $remainingDriveMinutes !== null
+            ? (float) max(1, min($remainingDriveMinutes, Simulator::DAILY_DRIVING_NORMAL))
+            : (float) Simulator::DAILY_DRIVING_NORMAL;
+
+        if ($driverCount >= 2) {
+            $crew = (float) (int) ($daily * Simulator::CREW_MAX_DRIVING_MIN / Simulator::DAILY_DRIVING_NORMAL);
+
+            return new self(2, $block, null, $crew, $reducedRestCount, $weeklyDeadline, $weeklyRestMinutes, null, null);
+        }
+
+        return new self(1, $block, $daily, null, $reducedRestCount, $weeklyDeadline, $weeklyRestMinutes, null, null);
+    }
+
+    /**
+     * A driver resuming mid-tour with an explicit, possibly asymmetric state
+     * (e.g. a full daily allowance but a partially-consumed driving block). Prefer
+     * this over {@see fresh()} when block and daily differ — fresh() caps both.
+     *
+     * @param  float  $blockRemainingMin  Minutes left in the current 4h30 block
+     * @param  float|null  $dailyRemainingMin  Minutes left today (solo; defaults to full)
+     * @param  float|null  $crewRemainingMin  Minutes left in the 30h crew window (crew; defaults to full)
+     * @param  int|null  $crewProgramUntil  Crew: timestamp at which the 21h program ends; null = from the first move
+     */
+    public static function resuming(
+        int $driverCount,
+        float $blockRemainingMin,
+        ?float $dailyRemainingMin = null,
+        ?float $crewRemainingMin = null,
+        int $reducedRestCount = 0,
+        ?CarbonInterface $weeklyDeadline = null,
+        int $weeklyRestMinutes = 2700,
+        bool $endedOnRest = false,
+        ?int $crewProgramUntil = null,
+    ): self {
+        if ($driverCount >= 2) {
+            return new self(
+                driverCount: 2,
+                blockRemainingMin: $blockRemainingMin,
+                dailyRemainingMin: null,
+                crewRemainingMin: $crewRemainingMin ?? (float) Simulator::CREW_MAX_DRIVING_MIN,
+                reducedRestCount: $reducedRestCount,
+                weeklyDeadline: $weeklyDeadline,
+                weeklyRestMinutes: $weeklyRestMinutes,
+                lastLat: null,
+                lastLng: null,
+                endedOnRest: $endedOnRest,
+                crewProgramUntil: $crewProgramUntil,
+            );
+        }
+
+        return new self(
+            driverCount: 1,
+            blockRemainingMin: $blockRemainingMin,
+            dailyRemainingMin: $dailyRemainingMin ?? (float) Simulator::DAILY_DRIVING_NORMAL,
+            crewRemainingMin: null,
+            reducedRestCount: $reducedRestCount,
+            weeklyDeadline: $weeklyDeadline,
+            weeklyRestMinutes: $weeklyRestMinutes,
+            lastLat: null,
+            lastLng: null,
+            endedOnRest: $endedOnRest,
+        );
+    }
+
+    /**
+     * Rebuild a DriverState from the simulator's internal mutable state array.
+     *
+     * @param  array<string, mixed>  $state
+     */
+    public static function fromEngineState(
+        array $state,
+        int $driverCount,
+        CarbonInterface $weeklyDeadline,
+        int $weeklyRestMinutes,
+        bool $endedOnRest = false,
+    ): self {
+        $coords = $state['lastCoords'] ?? null;
+        $lat = is_array($coords) ? ($coords['lat'] ?? null) : null;
+        $lng = is_array($coords) ? ($coords['lng'] ?? null) : null;
+
+        if ($driverCount >= 2) {
+            return new self(
+                driverCount: 2,
+                blockRemainingMin: (float) $state['blockRemaining'],
+                dailyRemainingMin: null,
+                crewRemainingMin: (float) ($state['crewRemaining'] ?? Simulator::CREW_MAX_DRIVING_MIN),
+                reducedRestCount: (int) ($state['reducedRestCount'] ?? 0),
+                weeklyDeadline: $weeklyDeadline,
+                weeklyRestMinutes: $weeklyRestMinutes,
+                lastLat: $lat,
+                lastLng: $lng,
+                endedOnRest: $endedOnRest,
+                crewProgramUntil: isset($state['crewProgramUntil']) ? (int) $state['crewProgramUntil'] : null,
+            );
+        }
+
+        return new self(
+            driverCount: 1,
+            blockRemainingMin: (float) $state['blockRemaining'],
+            dailyRemainingMin: (float) ($state['dailyRemaining'] ?? Simulator::DAILY_DRIVING_NORMAL),
+            crewRemainingMin: null,
+            reducedRestCount: (int) ($state['reducedRestCount'] ?? 0),
+            weeklyDeadline: $weeklyDeadline,
+            weeklyRestMinutes: $weeklyRestMinutes,
+            lastLat: $lat,
+            lastLng: $lng,
+            endedOnRest: $endedOnRest,
+        );
+    }
+
+    /**
+     * Convert to the simulator's internal mutable state array. Per-leg reporting
+     * counters are reset to zero so a leg's stats reflect only that leg.
+     *
+     * Mirrors the simulator's own initial driver state so a fresh state
+     * produces an identical engine array.
+     *
+     * @return array<string, mixed>
+     */
+    public function toEngineState(): array
+    {
+        $coords = ($this->lastLat !== null && $this->lastLng !== null)
+            ? ['lat' => $this->lastLat, 'lng' => $this->lastLng]
+            : null;
+
+        if ($this->driverCount >= 2) {
+            return [
+                'blockRemaining' => $this->blockRemainingMin,
+                'crewRemaining' => (float) ($this->crewRemainingMin ?? Simulator::CREW_MAX_DRIVING_MIN),
+                'totalDrivenMin' => 0,
+                'breakCount' => 0,
+                'crewChangeCount' => 0,
+                'banWaitCount' => 0,
+                // A crew normally swaps drivers instead of resting, but a driving ban of 8h or
+                // more is still absorbed into a (reduced) daily rest, and that path counts it.
+                // Omitting these left the counter to be created by the increment itself.
+                'dailyRestCount' => 0,
+                'totalRestMin' => 0,
+                'reducedRestCount' => $this->reducedRestCount,
+                'driver_count' => 2,
+                'lastCoords' => $coords,
+                'crewProgramUntil' => $this->crewProgramUntil,
+            ];
+        }
+
+        return [
+            'blockRemaining' => $this->blockRemainingMin,
+            'dailyRemaining' => $this->dailyRemainingMin ?? (float) Simulator::DAILY_DRIVING_NORMAL,
+            'totalDrivenMin' => 0,
+            'breakCount' => 0,
+            'crewChangeCount' => 0,
+            'banWaitCount' => 0,
+            'dailyRestCount' => 0,
+            'totalRestMin' => 0,
+            'reducedRestCount' => $this->reducedRestCount,
+            'driver_count' => 1,
+            'lastCoords' => $coords,
+        ];
+    }
+
+    /**
+     * The state of the same driver after a full daily rest: block, daily driving (or the crew's
+     * 20h and fresh 21h program) back to full.
+     *
+     * The rest is the one the simulator would have chosen ({@see dailyRestMinutes()}), so it is counted
+     * the way the simulator counts it: a solo driver's 9h rest uses up one of the three reductions
+     * between weekly rests, an 11h one does not, and a crew keeps no count.
+     */
+    public function afterDailyRest(): self
+    {
+        $usesAReduction = $this->driverCount < 2 && $this->dailyRestMinutes() === Simulator::DAILY_REST_REDUCED;
+
+        return self::fromArray(array_merge($this->toArray(), [
+            'reduced_rest_count' => $this->reducedRestCount + ($usesAReduction ? 1 : 0),
+            'block_remaining_min' => (float) Simulator::DRIVING_BLOCK_MIN,
+            'daily_remaining_min' => $this->driverCount >= 2 ? null : (float) Simulator::DAILY_DRIVING_NORMAL,
+            'crew_remaining_min' => $this->driverCount >= 2 ? (float) Simulator::CREW_MAX_DRIVING_MIN : null,
+            'crew_program_until' => null,
+            'ended_on_rest' => true,
+        ]));
+    }
+
+    /**
+     * The state of the same driver after a weekly rest: everything a daily rest gives back, and the
+     * reduced-rest counter back to zero, the way the simulator resets it at a weekly rest.
+     *
+     * The weekly deadline is left as it is: it is an absolute moment and this state does not know when the rest
+     * ended. A caller that tracks the real deadline moves it itself.
+     */
+    public function afterWeeklyRest(): self
+    {
+        return self::fromArray(array_merge($this->afterDailyRest()->toArray(), ['reduced_rest_count' => 0]));
+    }
+
+    /**
+     * The state of the driver after standing still for `$stayMin`: rested when the stay is at least the
+     * daily rest the simulator would give him ({@see dailyRestMinutes()}), unchanged when it is shorter, and
+     * with the reduced rests given back when the stay is a whole weekly rest ({@see afterWeeklyRest()}).
+     *
+     * The one rule for "he waited long enough at the gate to have had his night": a planner that chains
+     * legs asks it, so the 9h / 11h choice lives in a single place.
+     */
+    public function afterStay(int $stayMin): self
+    {
+        return match (true) {
+            $stayMin >= $this->weeklyRestMinutes => $this->afterWeeklyRest(),
+            $stayMin >= $this->dailyRestMinutes() => $this->afterDailyRest(),
+            default => $this,
+        };
+    }
+
+    /**
+     * The same state with the weekly rest due at `$deadline`, whatever it had before: after a weekly rest
+     * the next one falls due a work week from its end.
+     */
+    public function withWeeklyDeadline(CarbonInterface $deadline): self
+    {
+        return self::fromArray(array_merge($this->toArray(), ['weekly_deadline' => $deadline->toIso8601String()]));
+    }
+
+    /**
+     * The same state with the weekly rest due at `$deadline`, when it has none of its own.
+     */
+    public function withWeeklyDeadlineIfMissing(CarbonInterface $deadline): self
+    {
+        return $this->weeklyDeadline !== null
+            ? $this
+            : self::fromArray(array_merge($this->toArray(), ['weekly_deadline' => $deadline->toIso8601String()]));
+    }
+
+    /**
+     * How long the daily rest this driver would be given is, by the same rule the simulator applies:
+     * the crew always rests 9h; a solo driver 9h while he has reduced rests left, 11h after.
+     */
+    public function dailyRestMinutes(): int
+    {
+        return $this->driverCount >= 2
+            ? Simulator::DAILY_REST_REDUCED
+            : Simulator::dailyRestFor($this->reducedRestCount);
+    }
+
+    /**
+     * A short string that is the same for two states exactly when they behave the same in the simulator.
+     *
+     * Cheaper than hashing {@see toArray()}: a planner that keys a cache on the state asks for it tens of
+     * thousands of times. The coordinates are left out on purpose, the engine never reads them for a rule.
+     */
+    public function fingerprint(): string
+    {
+        return implode('|', [
+            $this->driverCount,
+            $this->blockRemainingMin,
+            $this->dailyRemainingMin ?? '-',
+            $this->crewRemainingMin ?? '-',
+            $this->reducedRestCount,
+            $this->weeklyDeadline?->getTimestamp() ?? '-',
+            $this->weeklyRestMinutes,
+            $this->endedOnRest ? 'r' : 'm',
+            $this->crewProgramUntil ?? '-',
+        ]);
+    }
+
+    /**
+     * The same state with the driving block and the day cut to what a rested driver has at most (4h30 and
+     * 9h; the crew's 20h): a state that came from elsewhere can never promise more than the simulator gives.
+     */
+    public function cappedToNormal(): self
+    {
+        $block = min($this->blockRemainingMin, (float) Simulator::DRIVING_BLOCK_MIN);
+        $daily = $this->dailyRemainingMin === null ? null : min($this->dailyRemainingMin, (float) Simulator::DAILY_DRIVING_NORMAL);
+        $crew = $this->crewRemainingMin === null ? null : min($this->crewRemainingMin, (float) Simulator::CREW_MAX_DRIVING_MIN);
+
+        if ($block === $this->blockRemainingMin && $daily === $this->dailyRemainingMin && $crew === $this->crewRemainingMin) {
+            return $this;
+        }
+
+        return new self(
+            $this->driverCount, $block, $daily, $crew, $this->reducedRestCount, $this->weeklyDeadline,
+            $this->weeklyRestMinutes, $this->lastLat, $this->lastLng, $this->endedOnRest, $this->crewProgramUntil,
+        );
+    }
+
+    /**
+     * Rehydrate from {@see toArray()} output (e.g. state persisted between requests).
+     *
+     * @param  array<string, mixed>  $data
+     */
+    public static function fromArray(array $data): self
+    {
+        return new self(
+            driverCount: (int) ($data['driver_count'] ?? 1),
+            blockRemainingMin: (float) ($data['block_remaining_min'] ?? Simulator::DRIVING_BLOCK_MIN),
+            dailyRemainingMin: isset($data['daily_remaining_min']) ? (float) $data['daily_remaining_min'] : null,
+            crewRemainingMin: isset($data['crew_remaining_min']) ? (float) $data['crew_remaining_min'] : null,
+            reducedRestCount: (int) ($data['reduced_rest_count'] ?? 0),
+            weeklyDeadline: isset($data['weekly_deadline']) && $data['weekly_deadline'] !== null
+                ? Carbon::parse($data['weekly_deadline'])
+                : null,
+            weeklyRestMinutes: (int) ($data['weekly_rest_minutes'] ?? 2700),
+            lastLat: isset($data['last_lat']) ? (float) $data['last_lat'] : null,
+            lastLng: isset($data['last_lng']) ? (float) $data['last_lng'] : null,
+            endedOnRest: (bool) ($data['ended_on_rest'] ?? false),
+            crewProgramUntil: isset($data['crew_program_until']) ? Carbon::parse($data['crew_program_until'])->getTimestamp() : null,
+        );
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function toArray(): array
+    {
+        return [
+            'driver_count' => $this->driverCount,
+            'block_remaining_min' => round($this->blockRemainingMin, 1),
+            'daily_remaining_min' => $this->dailyRemainingMin !== null ? round($this->dailyRemainingMin, 1) : null,
+            'crew_remaining_min' => $this->crewRemainingMin !== null ? round($this->crewRemainingMin, 1) : null,
+            'reduced_rest_count' => $this->reducedRestCount,
+            'weekly_deadline' => $this->weeklyDeadline?->toIso8601String(),
+            'weekly_rest_minutes' => $this->weeklyRestMinutes,
+            'last_lat' => $this->lastLat,
+            'last_lng' => $this->lastLng,
+            'ended_on_rest' => $this->endedOnRest,
+            'crew_program_until' => $this->crewProgramUntil !== null ? Carbon::createFromTimestamp($this->crewProgramUntil)->toIso8601String() : null,
+        ];
+    }
+}

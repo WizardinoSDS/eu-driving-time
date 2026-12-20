@@ -1,0 +1,1593 @@
+<?php
+
+namespace EuDrivingTime;
+
+use Carbon\Carbon;
+use Carbon\CarbonInterface;
+
+/**
+ * EU 561/2006 driving-time simulator: unified ETA (forward) and ETD (backward) engine.
+ *
+ * Walks a list of {@see RoutePoint}s applying:
+ *  - EU 561/2006 tachograph rules (driving blocks, breaks, daily/weekly rests)
+ *  - Country-specific driving bans (Sunday, holiday, night restrictions)
+ *  - Single driver and crew (2-driver) modes
+ *
+ * Both directions share the same rule engine; only the time direction and the order in which
+ * points are traversed differ. All durations are in minutes.
+ *
+ * Speed: iterates the points directly (O(n)). Ban lookups are O(1) through a country index with
+ * pre-computed integer timestamps. The tachograph state is a plain mutable array to avoid object overhead.
+ */
+class Simulator
+{
+    // ─── EU 561/2006 tachograph rules (minutes) ──────────────────────
+
+    public const DRIVING_BLOCK_MIN = 270;       // 4.5h max continuous driving
+
+    public const BREAK_45_MIN = 45;             // Minimum break after a 4.5h block
+
+    public const DAILY_DRIVING_NORMAL = 540;    // 9h daily driving
+
+    public const DAILY_DRIVING_EXTENDED = 600;  // 10h daily (max 2x/week)
+
+    public const DAILY_REST_NORMAL = 660;       // 11h daily rest
+
+    public const DAILY_REST_REDUCED = 540;      // 9h reduced daily rest (max 3x between weekly rests)
+
+    public const MAX_REDUCED_DAILY_RESTS = 3;
+
+    public const WEEKLY_REST_NORMAL = 2700;     // 45h weekly rest
+
+    public const WEEKLY_REST_REDUCED = 1440;    // 24h reduced weekly rest
+
+    public const SMART_PAUSE_THRESHOLD_H = 8;   // A forced stop of 8h or more counts as a daily rest
+
+    // ─── Crew mode ────────────────────────────────────────────────────
+
+    public const CREW_WINDOW_H = 30;
+
+    public const CREW_MAX_DRIVING_MIN = 1200;   // 20h max driving in a 30h window
+
+    /**
+     * The crew program: 21h out of 30, counted from the end of the rest. Everything the crew spends
+     * time on (ramp, ban, driver swap), not just driving, counts against it: with 5h already spent at the
+     * ramp, at most 16h of driving remain, however much each driver still has on the tachograph.
+     */
+    public const CREW_PROGRAM_MIN = 1260;
+
+    public const CREW_CHANGE_PAUSE_MIN = 5;     // 5 min driver swap pause every 4.5h block
+
+    public const WEEKLY_WORK_LIMIT_MIN = 8640;  // 6 x 24h = 144h max between weekly rests (EU 561/2006)
+
+    /**
+     * The daily rest the simulator picks for a driver who has already taken this many reduced rests
+     * between two weekly rests: 9h while he has reductions left, 11h after the third. A single rule,
+     * also read by anyone who needs to know how long the rest would be without consuming it.
+     */
+    public static function dailyRestFor(int $reducedRestCount): int
+    {
+        return $reducedRestCount < self::MAX_REDUCED_DAILY_RESTS ? self::DAILY_REST_REDUCED : self::DAILY_REST_NORMAL;
+    }
+
+    /**
+     * Simulate ETA — forward from a current position to the route destination.
+     *
+     * Points need not arrive sorted: they are ordered by `sequence` first.
+     *
+     * @param  list<RoutePoint>  $points  Route points; those with a sequence below `$startSequence` are skipped
+     * @param  int  $startSequence  Sequence of the point nearest to the current position
+     * @param  CarbonInterface  $now  Current datetime (simulation start); the result keeps its timezone
+     * @param  array<string, array<int, array{start: CarbonInterface, end: CarbonInterface}>>  $bansByCountry  Bans keyed by ISO country code (case-insensitive)
+     * @param  int  $driverCount  1 = solo, 2 = crew
+     * @param  int  $initialBlockMinutes  Remaining minutes in current driving block (default: 270)
+     * @param  int  $initialDailyMinutes  Remaining driving minutes today (default: 540); 0 = the day is used up, the simulation starts with the daily rest
+     * @param  int  $weeklyRestMinutes  Length of the weekly rest to take when one falls due (default: 45h)
+     * @param  CarbonInterface|null  $workWeekStart  End of the driver's last weekly rest; null = the week starts at `$now`
+     * @param  CarbonInterface|null  $restingSince  When the rest the driver is in right now began, if he is resting
+     * @param  array<int, array{after_sequence: int, minutes: int, type: string, stop_id: int, stop_sequence: int}>  $stopovers
+     *                                                                                                                           Stops along the way: after the point `after_sequence` the truck stands still for `minutes` (ramp, loading, ...)
+     * @param  int|null  $crewDriveMinutes  Crew: combined driving left today for both drivers; null = derived from `$initialDailyMinutes`
+     * @param  int|null  $crewProgramMinutes  Crew: what is left of the 21h program; null = the full program from the first move
+     * @return array{eta: CarbonInterface, itinerary: array, stats: array}
+     */
+    public function simulateEta(
+        array $points,
+        int $startSequence,
+        CarbonInterface $now,
+        array $bansByCountry = [],
+        int $driverCount = 1,
+        int $initialBlockMinutes = 270,
+        int $initialDailyMinutes = 540,
+        int $weeklyRestMinutes = 2700,
+        ?CarbonInterface $workWeekStart = null,
+        ?CarbonInterface $restingSince = null,
+        array $stopovers = [],
+        ?int $crewDriveMinutes = null,
+        ?int $crewProgramMinutes = null,
+    ): array {
+        $remaining = array_values(array_filter(
+            $this->sortedBySequence($points),
+            fn (RoutePoint $row): bool => $row->sequence >= $startSequence,
+        ));
+
+        if ($remaining === []) {
+            return [
+                'eta' => $now->copy(),
+                'itinerary' => [],
+                'stats' => $this->emptyStats($driverCount),
+            ];
+        }
+
+        $state = $this->initDriverState($driverCount, $initialBlockMinutes, $initialDailyMinutes);
+        $clock = $now->copy();
+        $itinerary = [];
+
+        if ($driverCount >= 2) {
+            if ($crewDriveMinutes !== null) {
+                $state['crewRemaining'] = max(0, min($crewDriveMinutes, self::CREW_MAX_DRIVING_MIN));
+            }
+
+            $state['crewProgramUntil'] = $crewProgramMinutes !== null
+                ? $clock->copy()->addMinutes(max(0, min($crewProgramMinutes, self::CREW_PROGRAM_MIN)))->getTimestamp()
+                : null;
+        }
+
+        // Pre-compute integer timestamps for all ban boundaries — avoids repeated Carbon
+        // comparisons in handleBans/capAtNextBan which dominate the hot loop.
+        $bansTs = $this->precomputeBans($bansByCountry);
+
+        // Resolve the weekly-rest deadline and take any overdue rest before driving.
+        $weeklyDeadline = $this->initWeeklyRest(
+            $clock, $workWeekStart, null, $weeklyRestMinutes, $itinerary, $state, $driverCount, $restingSince
+        );
+
+        $clock = $this->restBeforeDriving($clock, $restingSince, $weeklyDeadline, $weeklyRestMinutes, $itinerary, $state, $driverCount);
+
+        $result = $this->runForward(
+            $remaining, $clock, $bansTs, $state, $weeklyDeadline, $weeklyRestMinutes, $driverCount, $itinerary, false, $stopovers
+        );
+
+        return [
+            'eta' => $result['clock'],
+            'itinerary' => $result['itinerary'],
+            'stats' => $this->forwardStats($result['state'], $driverCount),
+        ];
+    }
+
+    /**
+     * Simulate a single leg (origin → destination) carrying tachograph state.
+     *
+     * Additive companion to {@see simulateEta}: instead of a fresh driver at a
+     * route start, it resumes from an arbitrary {@see DriverState} and returns the
+     * state the driver exits with, so a planner can chain consecutive legs. Uses
+     * the exact same forward rule engine ({@see runForward}) as simulateEta.
+     *
+     * Pure and stateless: the caller supplies the leg's points (obtaining or slicing
+     * them is a higher-level concern). The caller is responsible for thinning dense
+     * routes and should slice legs from the SAME route the whole-route ETA uses, so
+     * chained legs stay comparable to it.
+     *
+     * @param  list<RoutePoint>  $points  Points of this leg; ordered by `sequence` before use
+     * @param  CarbonInterface  $departAt  When driving on this leg begins
+     * @param  DriverState  $entryState  Driver state at the start of the leg
+     * @param  array<string, array<int, array{start: CarbonInterface, end: CarbonInterface}>>  $bansByCountry
+     * @param  CarbonInterface|null  $workWeekStart  Used only when the entry state carries no weekly deadline
+     */
+    public function simulateLeg(
+        array $points,
+        CarbonInterface $departAt,
+        DriverState $entryState,
+        array $bansByCountry = [],
+        ?CarbonInterface $workWeekStart = null,
+    ): LegResult {
+        $remaining = $this->sortedBySequence($points);
+
+        if ($remaining === []) {
+            return LegResult::empty($departAt, $entryState);
+        }
+
+        $driverCount = $entryState->driverCount;
+        $state = $entryState->toEngineState();
+        $clock = $departAt->copy();
+        $itinerary = [];
+        $bansTs = $this->precomputeBans($bansByCountry);
+        $weeklyRestMinutes = $entryState->weeklyRestMinutes;
+
+        // Same deadline resolution + overdue-rest handling as simulateEta; a carried
+        // deadline (chained leg) short-circuits the fresh work-week derivation.
+        $weeklyDeadline = $this->initWeeklyRest(
+            $clock, $workWeekStart, $entryState->weeklyDeadline?->copy(), $weeklyRestMinutes,
+            $itinerary, $state, $driverCount
+        );
+
+        // A driver who ended the previous leg on a rest must not have an entry ban
+        // re-converted into a fresh rest — the whole-route run would suppress it.
+        $enteredRested = $itinerary === [] && $entryState->endedOnRest;
+
+        $result = $this->runForward(
+            $remaining, $clock, $bansTs, $state, $weeklyDeadline, $weeklyRestMinutes, $driverCount, $itinerary, $enteredRested
+        );
+
+        $itin = $result['itinerary'];
+        $last = end($itin);
+        $endedOnRest = is_array($last) && in_array(
+            $last['type'] ?? '', ['daily_rest', 'smart_daily_rest', 'weekly_rest', 'crew_rest'], true
+        );
+
+        return LegResult::make(
+            departure: $departAt->copy(),
+            arrival: $result['clock'],
+            itinerary: $result['itinerary'],
+            stats: $this->forwardStats($result['state'], $driverCount),
+            exitState: DriverState::fromEngineState(
+                $result['state'], $driverCount, $result['weeklyDeadline'], $weeklyRestMinutes, $endedOnRest
+            ),
+        );
+    }
+
+    /**
+     * Order points by `sequence`. The sort is stable, so points sharing a sequence keep their input order.
+     *
+     * @param  list<RoutePoint>  $points
+     * @return list<RoutePoint>
+     */
+    private function sortedBySequence(array $points): array
+    {
+        $sorted = array_values($points);
+        usort($sorted, fn (RoutePoint $a, RoutePoint $b): int => $a->sequence <=> $b->sequence);
+
+        return $sorted;
+    }
+
+    /**
+     * Upper-case the country keys of a bans array, so `'de'` and `'DE'` hit the same bans
+     * (route points carry upper-case codes). Bans filed under spellings of the same country are merged,
+     * and each country's bans are ordered by start (stable), whatever order the caller gave them in.
+     *
+     * @param  array<string, array<int, array<string, mixed>>>  $bansByCountry
+     * @return array<string, array<int, array<string, mixed>>>
+     */
+    private function normalizeBanCountryKeys(array $bansByCountry): array
+    {
+        $normalized = [];
+
+        foreach ($bansByCountry as $country => $bans) {
+            $key = strtoupper(trim((string) $country));
+            $normalized[$key] = array_merge($normalized[$key] ?? [], array_values($bans));
+        }
+
+        foreach ($normalized as &$bans) {
+            usort($bans, fn (array $a, array $b): int => $a['start']->timestamp <=> $b['start']->timestamp);
+        }
+        unset($bans);
+
+        return $normalized;
+    }
+
+    /**
+     * Pre-index driving bans by country with integer timestamps for O(1) lookups.
+     *
+     * @param  array<string, array<int, array{start: CarbonInterface, end: CarbonInterface}>>  $bansByCountry
+     * @return array<string, array<int, array<string, mixed>>>
+     */
+    private function precomputeBans(array $bansByCountry): array
+    {
+        $bansTs = [];
+        foreach ($this->normalizeBanCountryKeys($bansByCountry) as $cc => $bans) {
+            foreach ($bans as $ban) {
+                $bansTs[$cc][] = [
+                    'start_ts' => $ban['start']->timestamp,
+                    'end_ts' => $ban['end']->timestamp,
+                    'scope_type' => $ban['scope_type'] ?? null,
+                    'bounding_box' => $ban['bounding_box'] ?? null,
+                    'start' => $ban['start'],  // keep Carbon refs for the rare case we need them
+                    'end' => $ban['end'],
+                ];
+            }
+        }
+
+        return $bansTs;
+    }
+
+    /**
+     * Resolve the effective weekly-rest deadline and settle a rest already due when the
+     * simulation starts. Shared by {@see simulateEta} and {@see simulateLeg}.
+     *
+     * A driver whose week is unknown starts it at the simulation start: assuming a calendar
+     * Monday gave a rested driver leaving on a Sunday a 45h rest before his first metre.
+     *
+     * A deadline already behind the clock is taken at that deadline, the latest legal moment,
+     * but only the part still running at the clock enters the itinerary. A rest that ended
+     * before the clock has happened; drawing it from the deadline put phases before departure.
+     *
+     * @param  CarbonInterface  $clock  Simulation start — moved to the end of a rest still running
+     * @param  CarbonInterface|null  $workWeekStart  End of the driver's last weekly rest, when known
+     * @param  CarbonInterface|null  $carriedDeadline  A deadline carried from a prior leg
+     * @param  CarbonInterface|null  $restingSince  When the rest the driver is in right now began
+     */
+    private function initWeeklyRest(
+        CarbonInterface &$clock,
+        ?CarbonInterface $workWeekStart,
+        ?CarbonInterface $carriedDeadline,
+        int $weeklyRestMinutes,
+        array &$itinerary,
+        array &$state,
+        int $driverCount,
+        ?CarbonInterface $restingSince = null,
+    ): CarbonInterface {
+        $state['weeklyRestCount'] = 0;
+
+        $deadline = $carriedDeadline
+            ?? ($workWeekStart ?? $clock)->copy()->addMinutes(self::WEEKLY_WORK_LIMIT_MIN);
+
+        /* A rest already running is the weekly rest when it spans the deadline — still resting
+           now that the deadline has passed, or a deadline that falls before even a daily rest
+           could end, so he cannot drive again before it. It runs from when it began, not from the
+           deadline: a driver who had been parked at the customer since Saturday
+           afternoon, with the deadline on Sunday 04:34, and starting the 45 h there put the delivery
+           at Tuesday 01:34, more than ten hours past the delivery window, for a lorry that would make
+           Monday easily. */
+        if ($restingSince !== null
+            && $restingSince->lt($clock)
+            && $deadline->lte($clock->copy()->max($restingSince->copy()->addMinutes(self::DAILY_REST_NORMAL)))) {
+            $restEnd = $restingSince->copy()->addMinutes($weeklyRestMinutes);
+
+            if ($restEnd->greaterThan($clock)) {
+                $minutes = (int) $clock->diffInMinutes($restEnd);
+                $itinerary[] = [
+                    'type' => 'weekly_rest',
+                    'start' => $clock->copy(),
+                    'end' => $restEnd->copy(),
+                    'duration_min' => $minutes,
+                    'country' => null,
+                    'coords' => $state['lastCoords'] ?? null,
+                    'note' => 'Weekly rest in progress since '.$restingSince->toIso8601String(),
+                ];
+                $state['weeklyRestCount']++;
+                $state['totalRestMin'] += $minutes;
+                $state['breakCount']++;
+                $clock = $restEnd->copy();
+            }
+
+            $this->resetTachographLimits($state, $driverCount);
+            $state['reducedRestCount'] = 0;
+            $deadline = $restEnd->copy()->addMinutes(self::WEEKLY_WORK_LIMIT_MIN);
+        }
+
+        while ($clock->greaterThanOrEqualTo($deadline)) {
+            $restEnd = $deadline->copy()->addMinutes($weeklyRestMinutes);
+
+            if ($restEnd->greaterThan($clock)) {
+                $minutes = (int) $clock->diffInMinutes($restEnd);
+                $itinerary[] = [
+                    'type' => 'weekly_rest',
+                    'start' => $clock->copy(),
+                    'end' => $restEnd->copy(),
+                    'duration_min' => $minutes,
+                    'country' => null,
+                    'coords' => $state['lastCoords'] ?? null,
+                    'note' => 'Mandatory weekly rest (EU 561/2006)',
+                ];
+                $state['weeklyRestCount']++;
+                $state['totalRestMin'] += $minutes;
+                $state['breakCount']++;
+                $clock = $restEnd->copy();
+            }
+
+            $this->resetTachographLimits($state, $driverCount);
+            $state['reducedRestCount'] = 0;
+            $deadline = $restEnd->copy()->addMinutes(self::WEEKLY_WORK_LIMIT_MIN);
+        }
+
+        return $deadline;
+    }
+
+    /**
+     * Build the forward-simulation stats block from the engine's final state.
+     *
+     * @param  array<string, mixed>  $state
+     * @return array<string, mixed>
+     */
+    private function forwardStats(array $state, int $driverCount): array
+    {
+        return [
+            'total_driving_min' => $state['totalDrivenMin'],
+            'break_count' => $state['breakCount'],
+            'crew_change_count' => $state['crewChangeCount'] ?? 0,
+            'ban_wait_count' => $state['banWaitCount'],
+            'daily_rest_count' => $state['dailyRestCount'] ?? 0,
+            'weekly_rest_count' => $state['weeklyRestCount'] ?? 0,
+            'total_rest_min' => $state['totalRestMin'],
+            'driver_count' => $driverCount,
+            'final_block_remaining_min' => $driverCount < 2
+                ? round($state['blockRemaining'], 1)
+                : null,
+            'final_daily_remaining_min' => $driverCount < 2
+                ? round($state['dailyRemaining'], 1)
+                : round($state['crewRemaining'], 1),
+        ];
+    }
+
+    /**
+     * Shared forward tachograph rule engine — the hot loop used by both
+     * {@see simulateEta} and {@see simulateLeg}.
+     *
+     * Walks the (already-sliced) breakdown from $clock applying driving blocks,
+     * breaks, daily/weekly rests and country bans on the passed-in mutable state.
+     *
+     * @param  list<RoutePoint>  $remaining  Points to drive, ordered by sequence
+     * @param  array<string, mixed>  $state  Initialized driver state (mutated locally)
+     * @param  array<string, array<int, array<string, mixed>>>  $bansTs  Pre-indexed bans
+     * @param  array  $itinerary  Seed itinerary (e.g. a pre-loop overdue rest)
+     * @param  array<int, array{after_sequence: int, minutes: int, type: string, stop_id: int, stop_sequence: int, until?: string, resets_crew?: bool, note?: string}>  $stopovers
+     *                                                                                                                                                                              Stops along the way, see {@see stopoversAt()}
+     * @return array{clock: CarbonInterface, itinerary: array, state: array, weeklyDeadline: CarbonInterface}
+     */
+    private function runForward(
+        array $remaining,
+        CarbonInterface $clock,
+        array $bansTs,
+        array $state,
+        CarbonInterface $weeklyDeadline,
+        int $weeklyRestMinutes,
+        int $driverCount,
+        array $itinerary = [],
+        bool $enteredRested = false,
+        array $stopovers = [],
+    ): array {
+        $prevCountry = null;
+        $stopovers = $this->pendingStopovers($stopovers, $remaining);
+
+        foreach ($remaining as $row) {
+            $country = $row->countryCode ?: ($prevCountry ?? '??');
+            $deltaMin = max(0, $row->minutesFromPrevious);
+            $countryChanged = $country !== $prevCountry;
+            $prevCountry = $country;
+
+            // Only re-check bans on country change — inner while loop handles advancing-time checks.
+            // This avoids ~50% of all handleBans calls (the per-segment ones where nothing changed).
+            if ($countryChanged) {
+                $clock = $this->handleBans('fwd', $clock, $country, $bansTs, $itinerary, $state, $driverCount,
+                    $row->lat, $row->lng, $weeklyRestMinutes, $weeklyDeadline, $enteredRested);
+            }
+
+            // After ban handling, check if we crossed the weekly rest deadline
+            $clock = $this->enforceWeeklyRest($clock, $weeklyDeadline, $weeklyRestMinutes, $itinerary, $state, $driverCount);
+
+            if ($deltaMin <= 0) {
+                $clock = $this->stopoversAt($row, $stopovers, $clock, $itinerary, $state, $weeklyDeadline, $weeklyRestMinutes, $driverCount);
+
+                continue;
+            }
+
+            $toDrive = $deltaMin;
+            $driveStart = $clock->copy();
+
+            while ($toDrive > 0.0001) {
+                // Re-check bans (clock advances, so bans may activate/deactivate)
+                $clock = $this->handleBans('fwd', $clock, $country, $bansTs, $itinerary, $state, $driverCount,
+                    $row->lat, $row->lng, $weeklyRestMinutes, $weeklyDeadline, $enteredRested);
+
+                // Check weekly rest deadline after ban handling (covers `continue` restarts too)
+                $clock = $this->enforceWeeklyRest($clock, $weeklyDeadline, $weeklyRestMinutes, $itinerary, $state, $driverCount);
+
+                // Determine how much we can drive in this chunk
+                $maxChunk = $toDrive;
+                $programLeft = INF;
+                if ($driverCount < 2) {
+                    $maxChunk = min($maxChunk, $state['blockRemaining'], $state['dailyRemaining']);
+                } else {
+                    $programLeft = $this->crewProgramLeft($state, $clock);
+                    $maxChunk = min($maxChunk, $state['blockRemaining'], $state['crewRemaining'], $programLeft);
+                }
+
+                // Also cap at next ban start in this country
+                $maxChunk = $this->capAtNextBan('fwd', $clock, $maxChunk, $country, $bansTs,
+                    $row->lat, $row->lng);
+
+                // If a tachograph limit stops us from driving, handle it
+                if ($maxChunk < 0.0001 && $toDrive > 0.0001) {
+                    // Figure out which limit is exhausted and insert the appropriate break/rest
+
+                    // Crew out of driving time or out of program: the 9h rest comes before the driver swap.
+                    if ($driverCount >= 2 && ($state['crewRemaining'] < 0.0001 || $programLeft < 0.0001)) {
+                        $restMin = self::DAILY_REST_REDUCED;
+
+                        // As for a solo driver: when the weekly deadline falls inside the rest, it is the weekly rest.
+                        if ($clock->copy()->addMinutes($restMin)->greaterThanOrEqualTo($weeklyDeadline)) {
+                            $clock = $this->weeklyRestNow($clock, $weeklyDeadline, $weeklyRestMinutes, $itinerary, $state, $driverCount);
+
+                            continue;
+                        }
+
+                        $clock = $this->insertBreak('fwd', $clock, $restMin, 'crew_rest', $itinerary, $state);
+                        $this->resetTachographLimits($state, $driverCount);
+                        $state['breakCount']++;
+                        $state['totalRestMin'] += $restMin;
+
+                        continue;
+                    }
+
+                    // Crew mode: 5-min driver swap when block is exhausted
+                    if ($driverCount >= 2 && $state['blockRemaining'] < 0.0001) {
+                        $clock = $this->insertBreak('fwd', $clock, self::CREW_CHANGE_PAUSE_MIN, 'crew_change', $itinerary, $state);
+                        $state['blockRemaining'] = self::DRIVING_BLOCK_MIN;
+                        $state['crewChangeCount'] = ($state['crewChangeCount'] ?? 0) + 1;
+                        $state['totalRestMin'] += self::CREW_CHANGE_PAUSE_MIN;
+
+                        continue;
+                    }
+
+                    if ($driverCount < 2 && $state['blockRemaining'] < 0.0001) {
+                        // If daily limit is also nearly exhausted, skip redundant 45min break → go straight to daily rest
+                        if ($state['dailyRemaining'] < 15.0) {
+                            $restMin = $this->dailyRestMinutes($state);
+                            // If weekly deadline falls within this rest window, go directly to weekly rest
+                            if ($clock->copy()->addMinutes($restMin)->greaterThanOrEqualTo($weeklyDeadline)) {
+                                $clock = $this->weeklyRestNow($clock, $weeklyDeadline, $weeklyRestMinutes, $itinerary, $state, $driverCount);
+
+                                continue;
+                            }
+                            $clock = $this->insertBreak('fwd', $clock, $restMin, 'daily_rest', $itinerary, $state);
+                            $state['blockRemaining'] = self::DRIVING_BLOCK_MIN;
+                            $state['dailyRemaining'] = self::DAILY_DRIVING_NORMAL;
+                            $state['breakCount']++;
+                            $state['dailyRestCount']++;
+                            $state['totalRestMin'] += $restMin;
+
+                            continue;
+                        }
+                        $clock = $this->insertBreak('fwd', $clock, self::BREAK_45_MIN, 'break_45min', $itinerary, $state);
+                        $state['blockRemaining'] = self::DRIVING_BLOCK_MIN;
+                        $state['breakCount']++;
+                        $state['totalRestMin'] += self::BREAK_45_MIN;
+
+                        continue;
+                    }
+                    if ($driverCount < 2 && $state['dailyRemaining'] < 0.0001) {
+                        $restMin = $this->dailyRestMinutes($state);
+                        // If weekly deadline falls within this rest window, go directly to weekly rest
+                        if ($clock->copy()->addMinutes($restMin)->greaterThanOrEqualTo($weeklyDeadline)) {
+                            $clock = $this->weeklyRestNow($clock, $weeklyDeadline, $weeklyRestMinutes, $itinerary, $state, $driverCount);
+
+                            continue;
+                        }
+                        $clock = $this->insertBreak('fwd', $clock, $restMin, 'daily_rest', $itinerary, $state);
+                        $state['blockRemaining'] = self::DRIVING_BLOCK_MIN;
+                        $state['dailyRemaining'] = self::DAILY_DRIVING_NORMAL;
+                        $state['breakCount']++;
+                        $state['dailyRestCount']++;
+                        $state['totalRestMin'] += $restMin;
+
+                        continue;
+                    }
+                    // If we get here, maxChunk is 0 for another reason (ban cap?) — skip
+                    break;
+                }
+
+                // Guard against floating-point noise
+                if ($maxChunk < 0.0001) {
+                    break;
+                }
+
+                $chunkEnd = $clock->copy()->addMinutes($maxChunk);
+
+                if ($maxChunk > 0) {
+                    $coords = ['lat' => $row->lat, 'lng' => $row->lng];
+                    $state['lastCoords'] = $coords;
+
+                    $itinerary[] = [
+                        'type' => 'drive',
+                        'start' => $clock->copy(),
+                        'end' => $chunkEnd->copy(),
+                        'duration_min' => round($maxChunk, 1),
+                        'country' => $country,
+                        'coords' => $coords,
+                    ];
+
+                    if ($driverCount < 2) {
+                        $state['blockRemaining'] -= $maxChunk;
+                        $state['dailyRemaining'] -= $maxChunk;
+                    } else {
+                        $state['blockRemaining'] -= $maxChunk;
+                        $state['crewRemaining'] -= $maxChunk;
+                    }
+                    $state['totalDrivenMin'] += $maxChunk;
+                }
+
+                $clock = $chunkEnd;
+                $toDrive -= $maxChunk;
+
+                // After each driving chunk, check weekly rest deadline
+                if ($toDrive > 0.0001) {
+                    $clock = $this->enforceWeeklyRest($clock, $weeklyDeadline, $weeklyRestMinutes, $itinerary, $state, $driverCount);
+                }
+            }
+
+            // Segment fully consumed — also check deadline here (when $toDrive hit 0)
+            $clock = $this->enforceWeeklyRest($clock, $weeklyDeadline, $weeklyRestMinutes, $itinerary, $state, $driverCount);
+
+            $clock = $this->stopoversAt($row, $stopovers, $clock, $itinerary, $state, $weeklyDeadline, $weeklyRestMinutes, $driverCount);
+        }
+
+        // ── Weekly rest enforcement (final safety net) ──
+        $clock = $this->enforceWeeklyRest($clock, $weeklyDeadline, $weeklyRestMinutes, $itinerary, $state, $driverCount);
+
+        // Merge consecutive drive segments for cleaner itinerary
+        $itinerary = $this->mergeConsecutiveDrives($itinerary, $driverCount);
+
+        // Enforce AETR block limits post-merge: no more than 4h30 continuous
+        // driving without a 45min break, regardless of country changes.
+        $itinerary = $this->enforceBlockLimits($itinerary, $driverCount);
+
+        return [
+            'clock' => $clock,
+            'itinerary' => $itinerary,
+            'state' => $state,
+            'weeklyDeadline' => $weeklyDeadline,
+        ];
+    }
+
+    /**
+     * The stops still ahead on the simulated stretch, in the order the truck meets them.
+     *
+     * A stop whose row lies before the first remaining row has already been passed: the truck is
+     * beyond it, so it no longer waits there. A stop with no minutes holds nobody up.
+     *
+     * @param  array<int, array{after_sequence: int, minutes: int, type: string, stop_id: int, stop_sequence: int, until?: string, resets_crew?: bool, note?: string}>  $stopovers
+     * @return list<array{after_sequence: int, minutes: int, type: string, stop_id: int, stop_sequence: int, until?: string, resets_crew?: bool, note?: string}>
+     */
+    private function pendingStopovers(array $stopovers, array $remaining): array
+    {
+        $first = $remaining[0] ?? null;
+
+        if ($stopovers === [] || $first === null) {
+            return [];
+        }
+
+        $pending = array_values(array_filter(
+            $stopovers,
+            fn (array $stop): bool => ((int) $stop['minutes'] > 0 || isset($stop['until'])) && (int) $stop['after_sequence'] >= (int) $first->sequence,
+        ));
+
+        usort($pending, fn (array $a, array $b): int => [(int) $a['after_sequence'], (int) $a['stop_sequence']] <=> [(int) $b['after_sequence'], (int) $b['stop_sequence']]);
+
+        return $pending;
+    }
+
+    /**
+     * Waits at the stops reached after driving the given row.
+     *
+     * Handling is not driving: the clock runs, but the day's driving and the 4h30 block stay as they were.
+     * The stop's own row may be missing once the route has been thinned, so the stop is taken at the
+     * first row from there on; arrival at the stop stays before it, not after.
+     *
+     * A train or ferry crossing is a stop with `until`: the clock runs to the later of the end of the
+     * minutes and `until`. With `resets_crew` the trailer leaves on another truck, so the crew here
+     * starts from zero after it: daily limits, reduced rests and the weekly deadline, which runs from
+     * the end of the crossing. The new deadline reaches the caller only on this path; the weekly rest
+     * inserted by an ordinary stop changes its deadline only here, as before.
+     *
+     * @param  list<array{after_sequence: int, minutes: int, type: string, stop_id: int, stop_sequence: int, until?: string, resets_crew?: bool, note?: string}>  $stopovers  Consumed in place (each handled stop is removed from the list)
+     * @param  array<string, mixed>  $state
+     */
+    private function stopoversAt(
+        RoutePoint $row,
+        array &$stopovers,
+        CarbonInterface $clock,
+        array &$itinerary,
+        array &$state,
+        CarbonInterface &$weeklyDeadline,
+        int $weeklyRestMinutes,
+        int $driverCount,
+    ): CarbonInterface {
+        $deadline = $weeklyDeadline;
+
+        while ($stopovers !== [] && (int) $stopovers[0]['after_sequence'] <= (int) $row->sequence) {
+            $stop = array_shift($stopovers);
+            $end = $clock->copy()->addMinutes((int) $stop['minutes']);
+
+            $duration = (int) $stop['minutes'];
+
+            if (isset($stop['until'])) {
+                $end = $end->max(Carbon::parse($stop['until'])->setTimezone($clock->getTimezone()));
+                $duration = (int) round(($end->getTimestamp() - $clock->getTimestamp()) / 60);
+            }
+
+            $itinerary[] = [
+                'type' => $stop['type'],
+                'start' => $clock->copy(),
+                'end' => $end->copy(),
+                'duration_min' => $duration,
+                'stop_id' => (int) $stop['stop_id'],
+                'stop_sequence' => (int) $stop['stop_sequence'],
+                'country' => null,
+                'coords' => ['lat' => $row->lat, 'lng' => $row->lng],
+                'note' => $stop['note'] ?? 'Stop handling',
+            ];
+
+            /* A stand-still as long as a daily rest is the rest itself: after 15h at a ramp the driver does
+               not wait another 9h, just like the long driving bans in {@see handleBans()}. For a crew,
+               without this the 21h program kept running through the stop and demanded a rest right after it. */
+            if ((int) $stop['minutes'] >= self::DAILY_REST_REDUCED) {
+                $this->resetTachographLimits($state, $driverCount);
+            }
+
+            if (! empty($stop['resets_crew'])) {
+                $this->resetTachographLimits($state, $driverCount);
+                $state['reducedRestCount'] = 0;
+                $deadline = $weeklyDeadline = $end->copy()->addMinutes(self::WEEKLY_WORK_LIMIT_MIN);
+            }
+
+            $clock = $this->enforceWeeklyRest($end, $deadline, $weeklyRestMinutes, $itinerary, $state, $driverCount);
+        }
+
+        return $clock;
+    }
+
+    /**
+     * Simulate ETD — backward from desired arrival time to compute required departure.
+     *
+     * Walks the breakdown in reverse order, subtracting driving time while
+     * respecting the same tachograph rules and country bans.
+     *
+     * The crew keeps its 21h program here too, walked backwards ({@see crewProgramLeftBackwards()}).
+     * Stops along the way are not part of it: the backward simulation is meant for a route without
+     * stops, so it has no way to know them.
+     *
+     * @param  list<RoutePoint>  $points  Route points; ordered by `sequence` before use
+     * @param  CarbonInterface  $arrival  Desired arrival datetime at destination; the result keeps its timezone
+     * @param  array<string, array<int, array{start: CarbonInterface, end: CarbonInterface}>>  $bansByCountry  Bans keyed by ISO country code (case-insensitive)
+     * @param  int  $driverCount  1 = solo, 2 = crew
+     * @param  int  $initialBlockMinutes  Remaining minutes in current driving block (default: 270)
+     * @param  int  $initialDailyMinutes  Remaining driving minutes today (default: 540)
+     * @return array{etd: CarbonInterface, itinerary: array, stats: array}
+     */
+    public function simulateEtd(
+        array $points,
+        CarbonInterface $arrival,
+        array $bansByCountry = [],
+        int $driverCount = 1,
+        int $initialBlockMinutes = 270,
+        int $initialDailyMinutes = 540,
+    ): array {
+        $reversed = array_reverse($this->sortedBySequence($points));
+        $bansByCountry = $this->normalizeBanCountryKeys($bansByCountry);
+
+        if ($reversed === []) {
+            return [
+                'etd' => $arrival->copy(),
+                'itinerary' => [],
+                'stats' => $this->emptyStats($driverCount),
+            ];
+        }
+
+        $state = $this->initDriverState($driverCount, $initialBlockMinutes, $initialDailyMinutes);
+        $clock = $arrival->copy();
+        $itinerary = [];
+        $prevCountry = null;
+        $firstRow = true;
+
+        foreach ($reversed as $row) {
+            $country = $row->countryCode ?: ($prevCountry ?? '??');
+            $deltaMin = max(0, $row->minutesFromPrevious);
+            $prevCountry = $country;
+
+            // On first row (destination), don't subtract — we start AT destination
+            if ($firstRow) {
+                $firstRow = false;
+                // Still check bans — if arrival is during a ban, we need to adjust
+                $clock = $this->handleBans('bwd', $clock, $country, $bansByCountry, $itinerary, $state, $driverCount,
+                    $row->lat, $row->lng);
+                if ($deltaMin <= 0) {
+                    continue;
+                }
+            }
+
+            if ($deltaMin <= 0) {
+                continue;
+            }
+
+            $toDrive = $deltaMin;
+
+            while ($toDrive > 0.0001) {
+                $clock = $this->handleBans('bwd', $clock, $country, $bansByCountry, $itinerary, $state, $driverCount,
+                    $row->lat, $row->lng);
+
+                // Cap at next ban
+                $maxChunk = $toDrive;
+                $programLeft = INF;
+                if ($driverCount < 2) {
+                    $maxChunk = min($maxChunk, $state['blockRemaining'], $state['dailyRemaining']);
+                } else {
+                    $programLeft = $this->crewProgramLeftBackwards($state, $clock);
+                    $maxChunk = min($maxChunk, $state['blockRemaining'], $state['crewRemaining'], $programLeft);
+                }
+                $maxChunk = $this->capAtNextBan('bwd', $clock, $maxChunk, $country, $bansByCountry,
+                    $row->lat, $row->lng);
+
+                // If a tachograph limit stops us from driving, handle it
+                if ($maxChunk < 0.0001 && $toDrive > 0.0001) {
+                    // Crew out of program: the 9h rest, as before ({@see crewProgramLeftBackwards()}).
+                    if ($driverCount >= 2 && $programLeft < 0.0001) {
+                        $restMin = self::DAILY_REST_REDUCED;
+                        $clock = $this->insertBreak('bwd', $clock, $restMin, 'crew_rest', $itinerary, $state);
+                        $this->resetTachographLimits($state, $driverCount);
+                        $state['crewDutyEnd'] = null;
+                        $state['breakCount']++;
+                        $state['totalRestMin'] += $restMin;
+
+                        continue;
+                    }
+
+                    // Crew mode: 5-min driver swap when block is exhausted
+                    if ($driverCount >= 2 && $state['blockRemaining'] < 0.0001) {
+                        $clock = $this->insertBreak('bwd', $clock, self::CREW_CHANGE_PAUSE_MIN, 'crew_change', $itinerary, $state);
+                        $state['blockRemaining'] = self::DRIVING_BLOCK_MIN;
+                        $state['crewChangeCount'] = ($state['crewChangeCount'] ?? 0) + 1;
+                        $state['totalRestMin'] += self::CREW_CHANGE_PAUSE_MIN;
+
+                        continue;
+                    }
+
+                    if ($driverCount < 2 && $state['blockRemaining'] < 0.0001) {
+                        // If daily limit is also nearly exhausted, skip redundant 45min break → go straight to daily rest
+                        if ($state['dailyRemaining'] < 15.0) {
+                            $restMin = $this->dailyRestMinutes($state);
+                            $clock = $this->insertBreak('bwd', $clock, $restMin, 'daily_rest', $itinerary, $state);
+                            $state['blockRemaining'] = self::DRIVING_BLOCK_MIN;
+                            $state['dailyRemaining'] = self::DAILY_DRIVING_NORMAL;
+                            $state['breakCount']++;
+                            $state['dailyRestCount']++;
+                            $state['totalRestMin'] += $restMin;
+
+                            continue;
+                        }
+                        $clock = $this->insertBreak('bwd', $clock, self::BREAK_45_MIN, 'break_45min', $itinerary, $state);
+                        $state['blockRemaining'] = self::DRIVING_BLOCK_MIN;
+                        $state['breakCount']++;
+                        $state['totalRestMin'] += self::BREAK_45_MIN;
+
+                        continue;
+                    }
+                    if ($driverCount < 2 && $state['dailyRemaining'] < 0.0001) {
+                        $restMin = $this->dailyRestMinutes($state);
+                        $clock = $this->insertBreak('bwd', $clock, $restMin, 'daily_rest', $itinerary, $state);
+                        $state['blockRemaining'] = self::DRIVING_BLOCK_MIN;
+                        $state['dailyRemaining'] = self::DAILY_DRIVING_NORMAL;
+                        $state['breakCount']++;
+                        $state['dailyRestCount']++;
+                        $state['totalRestMin'] += $restMin;
+
+                        continue;
+                    }
+                    if ($driverCount >= 2 && $state['crewRemaining'] < 0.0001) {
+                        $restMin = self::DAILY_REST_REDUCED;
+                        $clock = $this->insertBreak('bwd', $clock, $restMin, 'crew_rest', $itinerary, $state);
+                        $state['crewRemaining'] = self::CREW_MAX_DRIVING_MIN;
+                        $state['blockRemaining'] = self::DRIVING_BLOCK_MIN;
+                        $state['crewDutyEnd'] = null;
+                        $state['breakCount']++;
+                        $state['totalRestMin'] += $restMin;
+
+                        continue;
+                    }
+                    break;
+                }
+
+                // Guard against floating-point noise
+                if ($maxChunk < 0.0001) {
+                    break;
+                }
+
+                $chunkStart = $clock->copy()->subMinutes($maxChunk);
+
+                if ($maxChunk > 0) {
+                    $coords = ['lat' => $row->lat, 'lng' => $row->lng];
+                    $state['lastCoords'] = $coords;
+
+                    $itinerary[] = [
+                        'type' => 'drive',
+                        'start' => $chunkStart->copy(),
+                        'end' => $clock->copy(),
+                        'duration_min' => round($maxChunk, 1),
+                        'country' => $country,
+                        'coords' => $coords,
+                    ];
+
+                    if ($driverCount < 2) {
+                        $state['blockRemaining'] -= $maxChunk;
+                        $state['dailyRemaining'] -= $maxChunk;
+                    } else {
+                        $state['blockRemaining'] -= $maxChunk;
+                        $state['crewRemaining'] -= $maxChunk;
+                    }
+                    $state['totalDrivenMin'] += $maxChunk;
+                }
+
+                $clock = $chunkStart;
+                $toDrive -= $maxChunk;
+            }
+        }
+
+        // Merge consecutive drives and reverse itinerary for chronological order
+        // Merge consecutive drive segments for cleaner itinerary
+        $itinerary = $this->mergeConsecutiveDrives($itinerary, $driverCount);
+        $itinerary = $this->enforceBlockLimits($itinerary, $driverCount);
+        $itinerary = array_reverse($itinerary);
+
+        return [
+            'etd' => $clock,
+            'itinerary' => $itinerary,
+            'stats' => [
+                'total_driving_min' => $state['totalDrivenMin'],
+                'break_count' => $state['breakCount'],
+                'ban_wait_count' => $state['banWaitCount'],
+                'daily_rest_count' => $state['dailyRestCount'] ?? 0,
+                'total_rest_min' => $state['totalRestMin'],
+                'driver_count' => $driverCount,
+                'final_block_remaining_min' => $driverCount < 2
+                    ? round($state['blockRemaining'], 1)
+                    : null,
+                'final_daily_remaining_min' => $driverCount < 2
+                    ? round($state['dailyRemaining'], 1)
+                    : round($state['crewRemaining'], 1),
+            ],
+        ];
+    }
+
+    // ─── Private: Ban Handling (unified forward/backward) ──────────
+
+    /**
+     * Check if the current clock falls inside a driving ban for the given country, and keep waiting
+     * until it falls inside none: bans that touch or overlap are resolved one after the other, each
+     * wait its own event.
+     *
+     * Forward ('fwd'): fast-forward past the ban end (or apply smart pause).
+     * Backward ('bwd'): jump backward to before the ban started (or apply smart pause).
+     *
+     * @param  'fwd'|'bwd'  $direction
+     * @param  array  $bansByCountry  Pre-computed bans indexed by country with start_ts/end_ts + Carbon refs
+     */
+    private function handleBans(
+        string $direction,
+        CarbonInterface $clock,
+        string $country,
+        array $bansByCountry,
+        array &$itinerary,
+        array &$state,
+        int $driverCount,
+        ?float $lat = null,
+        ?float $lng = null,
+        int $weeklyRestMinutes = 2700,
+        ?CarbonInterface &$weeklyDeadline = null,
+        bool $enteredRested = false,
+    ): CarbonInterface {
+        $banCount = count($bansByCountry[$country] ?? []);
+
+        for ($pass = 0; $pass <= $banCount * 2; $pass++) {
+            $next = $this->resolveOneBan($direction, $clock, $country, $bansByCountry, $itinerary, $state, $driverCount,
+                $lat, $lng, $weeklyRestMinutes, $weeklyDeadline, $enteredRested);
+            if ($next === null) {
+                break;
+            }
+            $clock = $next;
+        }
+
+        return $clock;
+    }
+
+    /**
+     * Wait out the first ban that holds the clock, if any.
+     *
+     * @param  'fwd'|'bwd'  $direction
+     * @param  array  $bansByCountry  Pre-computed bans indexed by country with start_ts/end_ts + Carbon refs
+     * @return CarbonInterface|null The clock after the wait, or null when no ban holds it
+     */
+    private function resolveOneBan(
+        string $direction,
+        CarbonInterface $clock,
+        string $country,
+        array $bansByCountry,
+        array &$itinerary,
+        array &$state,
+        int $driverCount,
+        ?float $lat,
+        ?float $lng,
+        int $weeklyRestMinutes,
+        ?CarbonInterface &$weeklyDeadline,
+        bool $enteredRested,
+    ): ?CarbonInterface {
+        $bans = $bansByCountry[$country] ?? [];
+        if (empty($bans)) {
+            return null;
+        }
+
+        $clockTs = $clock->timestamp;
+
+        foreach ($bans as $ban) {
+            if ($this->banExcludesPoint($ban, $lat, $lng)) {
+                continue;
+            }
+            // Fast integer comparison — avoids Carbon::greaterThan/lessThan overhead.
+            // Falls back to Carbon->timestamp when called from ETD path (no pre-computed ts).
+            $startTs = $ban['start_ts'] ?? $ban['start']->timestamp;
+            $endTs = $ban['end_ts'] ?? $ban['end']->timestamp;
+            $insideBan = $direction === 'fwd'
+                ? ($clockTs >= $startTs && $clockTs < $endTs)
+                : ($clockTs > $startTs && $clockTs <= $endTs);
+            if ($insideBan) {
+                $targetEdge = ($direction === 'fwd' ? $ban['end'] : $ban['start'])->copy()->setTimezone($clock->getTimezone());
+                $remainingWaitH = abs($clockTs - $targetEdge->timestamp) / 3600;
+
+                if ($remainingWaitH >= self::SMART_PAUSE_THRESHOLD_H) {
+                    // Don't convert to rest if driver ALREADY rested — avoid back-to-back rests.
+                    // At a leg boundary the itinerary is empty, so $enteredRested carries the
+                    // "previous leg ended on a rest" signal across the split.
+                    $lastEvent = end($itinerary);
+                    $alreadyRested = ($lastEvent && in_array($lastEvent['type'] ?? '', ['daily_rest', 'smart_daily_rest', 'weekly_rest', 'crew_rest'], true))
+                        || ($itinerary === [] && $enteredRested);
+                    if (! $alreadyRested) {
+                        $waitMin = (int) round($remainingWaitH * 60);
+                        $baseRestMin = $driverCount >= 2
+                            ? self::DAILY_REST_REDUCED
+                            : $this->dailyRestMinutes($state);
+
+                        // Absorb the full ban into the rest — don't leave a residual ban_wait
+                        // Cap at configured weekly rest duration to avoid absurd rests
+                        $restMin = (int) min(max($baseRestMin, $waitMin), $weeklyRestMinutes);
+
+                        $afterRest = $direction === 'fwd'
+                            ? $clock->copy()->addMinutes($restMin)
+                            : $clock->copy()->subMinutes($restMin);
+
+                        $restType = $restMin >= 1440 ? 'weekly_rest' : 'smart_daily_rest';
+                        $itinerary[] = [
+                            'type' => $restType,
+                            'start' => $direction === 'fwd' ? $clock->copy() : $afterRest->copy(),
+                            'end' => $direction === 'fwd' ? $afterRest->copy() : $clock->copy(),
+                            'duration_min' => $restMin,
+                            'country' => $country,
+                            'coords' => $state['lastCoords'],
+                            'note' => $restMin > $baseRestMin
+                                ? 'Driving ban '.round($remainingWaitH, 1).'h absorbed into rest'
+                                : 'Driving ban ≥8h converted to daily rest',
+                        ];
+
+                        $this->resetTachographLimits($state, $driverCount);
+                        $state['breakCount']++;
+                        $state['dailyRestCount']++;
+                        $state['totalRestMin'] += $restMin;
+                        if ($restType === 'weekly_rest') {
+                            $state['weeklyRestCount'] = ($state['weeklyRestCount'] ?? 0) + 1;
+                            $state['reducedRestCount'] = 0;
+                        }
+                        // Reset weekly deadline: 144h from the END of this rest
+                        if ($restMin >= 1440 && $weeklyDeadline !== null) {
+                            $weeklyDeadline = $afterRest->copy()->addMinutes(self::WEEKLY_WORK_LIMIT_MIN);
+                        }
+
+                        return $afterRest;
+                    }
+                    // Already rested — fall through to regular ban_wait
+                }
+
+                // Short ban — jump to the target edge
+                $waitMin = $clock->diffInMinutes($targetEdge, true);
+                $itinerary[] = [
+                    'type' => 'ban_wait',
+                    'start' => $direction === 'fwd' ? $clock->copy() : $targetEdge->copy(),
+                    'end' => $direction === 'fwd' ? $targetEdge->copy() : $clock->copy(),
+                    'duration_min' => $waitMin,
+                    'country' => $country,
+                    'coords' => $state['lastCoords'],
+                ];
+                $state['banWaitCount']++;
+                $state['totalRestMin'] += $waitMin;
+
+                return $targetEdge->copy();
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Cap the driving chunk so we don't drive into a ban.
+     *
+     * Forward: cap at ban start so chunkEnd doesn't extend into the ban.
+     * Backward: cap at ban end so chunkStart doesn't extend before the ban.
+     *
+     * A chunk capped exactly on the edge leaves the clock on it, which {@see handleBans()} counts as
+     * inside the ban when approaching it (forward: the start, backward: the end), so the next pass waits.
+     *
+     * @param  'fwd'|'bwd'  $direction
+     */
+    private function capAtNextBan(
+        string $direction,
+        CarbonInterface $clock,
+        float $maxChunk,
+        string $country,
+        array $bansByCountry,
+        ?float $lat = null,
+        ?float $lng = null,
+    ): float {
+        $bans = $bansByCountry[$country] ?? [];
+        if (empty($bans)) {
+            return $maxChunk;
+        }
+
+        $clockTs = $clock->timestamp;
+        $chunkSec = (int) ($maxChunk * 60);
+        $borderTs = $direction === 'fwd'
+            ? $clockTs + $chunkSec
+            : $clockTs - $chunkSec;
+
+        $nearest = $maxChunk;
+
+        foreach ($bans as $ban) {
+            if ($this->banExcludesPoint($ban, $lat, $lng)) {
+                continue;
+            }
+
+            $startTs = $ban['start_ts'] ?? $ban['start']->timestamp;
+            $endTs = $ban['end_ts'] ?? $ban['end']->timestamp;
+
+            if ($direction === 'fwd') {
+                if ($borderTs > $startTs && $clockTs < $startTs) {
+                    $nearest = min($nearest, ($startTs - $clockTs) / 60);
+                }
+            } elseif ($borderTs < $endTs && $clockTs > $endTs) {
+                $nearest = min($nearest, ($clockTs - $endTs) / 60);
+            }
+        }
+
+        return $nearest < $maxChunk ? max(0.0, (float) $nearest) : $maxChunk;
+    }
+
+    // ─── Private: Break Insertion (unified forward/backward) ────────
+
+    /**
+     * Insert a break/rest event.
+     *
+     * Forward: break starts at clock, ends durationMin later.
+     * Backward: break ends at clock, starts durationMin earlier.
+     *
+     * @param  'fwd'|'bwd'  $direction
+     */
+    private function insertBreak(
+        string $direction,
+        CarbonInterface $clock,
+        int $durationMin,
+        string $type,
+        array &$itinerary,
+        array &$state,
+    ): CarbonInterface {
+        $edge = $direction === 'fwd'
+            ? $clock->copy()->addMinutes($durationMin)
+            : $clock->copy()->subMinutes($durationMin);
+
+        $itinerary[] = [
+            'type' => $type,
+            'start' => $direction === 'fwd' ? $clock->copy() : $edge->copy(),
+            'end' => $direction === 'fwd' ? $edge->copy() : $clock->copy(),
+            'duration_min' => $durationMin,
+            'coords' => $state['lastCoords'],
+        ];
+
+        return $edge;
+    }
+
+    // ─── Private: Helpers (shared) ──────────────────────────────────
+
+    /**
+     * Check whether a ban's bounding box excludes the given GPS point.
+     */
+    private function banExcludesPoint(array $ban, ?float $lat, ?float $lng): bool
+    {
+        if ($lat === null || $lng === null) {
+            return false;
+        }
+        if (! isset($ban['bounding_box']) || $ban['bounding_box'] === null) {
+            return false;
+        }
+        $box = $ban['bounding_box'];
+
+        return $lat < ($box['min_lat'] ?? -90)
+            || $lat > ($box['max_lat'] ?? 90)
+            || $lng < ($box['min_lng'] ?? -180)
+            || $lng > ($box['max_lng'] ?? 180);
+    }
+
+    /**
+     * Insert weekly rest NOW (regardless of deadline) — used when the deadline
+     * is imminent and a daily rest would be redundant.
+     */
+    private function weeklyRestNow(
+        CarbonInterface $clock,
+        CarbonInterface &$deadline,
+        int $weeklyRestMinutes,
+        array &$itinerary,
+        array &$state,
+        int $driverCount,
+    ): CarbonInterface {
+        $itinerary[] = [
+            'type' => 'weekly_rest',
+            'start' => $clock->copy(),
+            'end' => $clock->copy()->addMinutes($weeklyRestMinutes),
+            'duration_min' => $weeklyRestMinutes,
+            'country' => null,
+            'coords' => $state['lastCoords'] ?? null,
+            'note' => 'Mandatory weekly rest (EU 561/2006)',
+        ];
+        $clock = $clock->copy()->addMinutes($weeklyRestMinutes);
+        $state['weeklyRestCount'] = ($state['weeklyRestCount'] ?? 0) + 1;
+        $state['totalRestMin'] += $weeklyRestMinutes;
+        $state['breakCount']++;
+        $this->resetTachographLimits($state, $driverCount);
+        $state['reducedRestCount'] = 0;
+        $deadline = $clock->copy()->addMinutes(self::WEEKLY_WORK_LIMIT_MIN);
+
+        return $clock;
+    }
+
+    /**
+     * Insert mandatory weekly rest if clock has passed the deadline.
+     * Resets the deadline for the next cycle (rest_end + 144h).
+     *
+     * @param  CarbonInterface  $weeklyDeadline  Passed by value — caller must use returned value
+     */
+    private function enforceWeeklyRest(
+        CarbonInterface $clock,
+        CarbonInterface &$deadline,
+        int $weeklyRestMinutes,
+        array &$itinerary,
+        array &$state,
+        int $driverCount = 1,
+    ): CarbonInterface {
+        if ($clock->lessThan($deadline)) {
+            return $clock;
+        }
+
+        // Weekly rest deadline crossed — insert mandatory rest
+
+        $itinerary[] = [
+            'type' => 'weekly_rest',
+            'start' => $clock->copy(),
+            'end' => $clock->copy()->addMinutes($weeklyRestMinutes),
+            'duration_min' => $weeklyRestMinutes,
+            'country' => null,
+            'coords' => $state['lastCoords'] ?? null,
+            'note' => 'Mandatory weekly rest (EU 561/2006)',
+        ];
+
+        $clock = $clock->copy()->addMinutes($weeklyRestMinutes);
+        $state['weeklyRestCount'] = ($state['weeklyRestCount'] ?? 0) + 1;
+        $state['totalRestMin'] += $weeklyRestMinutes;
+        $state['breakCount']++;
+        $this->resetTachographLimits($state, $driverCount);
+        $state['reducedRestCount'] = 0;
+
+        // Reset deadline: 144h from the END of this rest
+        $deadline = $clock->copy()->addMinutes(self::WEEKLY_WORK_LIMIT_MIN);
+
+        return $clock;
+    }
+
+    /**
+     * Reset tachograph limits after a daily rest or smart pause.
+     */
+    private function resetTachographLimits(array &$state, int $driverCount): void
+    {
+        if ($driverCount < 2) {
+            $state['blockRemaining'] = self::DRIVING_BLOCK_MIN;
+            $state['dailyRemaining'] = self::DAILY_DRIVING_NORMAL;
+        } else {
+            $state['blockRemaining'] = self::DRIVING_BLOCK_MIN;
+            $state['crewRemaining'] = self::CREW_MAX_DRIVING_MIN;
+            // The 21h program starts at the first move after the rest, see {@see crewProgramLeft()}.
+            $state['crewProgramUntil'] = null;
+        }
+    }
+
+    /**
+     * The crew program walked backwards: the working period ends at arrival (or at the start of the
+     * rest after it) and lasts at most 21h, whatever the crew does in it: driving, swaps, waiting
+     * out bans. The mirror of {@see crewProgramLeft()}: without it, a departure computed backwards
+     * came out later than the crew can actually leave to arrive on time.
+     *
+     * @param  array<string, mixed>  $state
+     */
+    private function crewProgramLeftBackwards(array &$state, CarbonInterface $clock): float
+    {
+        $state['crewDutyEnd'] ??= $clock->getTimestamp();
+
+        return max(0.0, self::CREW_PROGRAM_MIN - ($state['crewDutyEnd'] - $clock->getTimestamp()) / 60);
+    }
+
+    /**
+     * What is left of the crew program, in minutes. The clock starts at the first calculation after a
+     * rest (or at the very beginning, when it is unknown how much was used) and runs whatever the crew does.
+     *
+     * @param  array<string, mixed>  $state
+     */
+    private function crewProgramLeft(array &$state, CarbonInterface $clock): float
+    {
+        $state['crewProgramUntil'] ??= $clock->getTimestamp() + self::CREW_PROGRAM_MIN * 60;
+
+        return max(0.0, ($state['crewProgramUntil'] - $clock->getTimestamp()) / 60);
+    }
+
+    /**
+     * The driver used up his day before departure: the daily rest first (for a crew, the 9h crew
+     * rest), then the road.
+     *
+     * The rest is counted from when he stopped, not from now. A driver parked since 19:04 has already
+     * done part of it, and one who has stood long enough leaves now, on a full day. When the weekly
+     * rest deadline falls inside it, it is the weekly rest itself, as on the road.
+     *
+     * @param  array<int, array<string, mixed>>  $itinerary
+     * @param  array<string, mixed>  $state
+     */
+    private function restBeforeDriving(
+        CarbonInterface $clock,
+        ?CarbonInterface $restingSince,
+        CarbonInterface &$weeklyDeadline,
+        int $weeklyRestMinutes,
+        array &$itinerary,
+        array &$state,
+        int $driverCount,
+    ): CarbonInterface {
+        $crew = $driverCount >= 2;
+        $programDone = $crew && ($state['crewProgramUntil'] ?? null) !== null && $this->crewProgramLeft($state, $clock) < 0.0001;
+
+        if ($crew ? ($state['crewRemaining'] >= 0.0001 && ! $programDone) : $state['dailyRemaining'] >= 0.0001) {
+            return $clock;
+        }
+
+        $restMin = $crew ? self::DAILY_REST_REDUCED : $this->dailyRestMinutes($state);
+        $began = $restingSince !== null && $restingSince->lt($clock) ? $restingSince->copy() : $clock->copy();
+        $end = $began->copy()->addMinutes($restMin);
+
+        if ($end->greaterThanOrEqualTo($weeklyDeadline) && $end->greaterThan($clock)) {
+            return $this->weeklyRestNow($clock, $weeklyDeadline, $weeklyRestMinutes, $itinerary, $state, $driverCount);
+        }
+
+        if ($end->greaterThan($clock)) {
+            $minutes = (int) $clock->diffInMinutes($end);
+            $itinerary[] = [
+                'type' => $crew ? 'crew_rest' : 'daily_rest',
+                'start' => $clock->copy(),
+                'end' => $end->copy(),
+                'duration_min' => $minutes,
+                'coords' => $state['lastCoords'] ?? null,
+                'note' => 'Day used up; daily rest counted from '.$began->toIso8601String(),
+            ];
+            $state['breakCount']++;
+            $state['dailyRestCount'] += $crew ? 0 : 1;
+            $state['totalRestMin'] += $minutes;
+            $clock = $end;
+        }
+
+        $this->resetTachographLimits($state, $driverCount);
+
+        return $clock;
+    }
+
+    /**
+     * Determine daily rest duration per EU 561/2006:
+     * - First 3 daily rests between weekly rests are 9h (reduced)
+     * - After 3 reductions, switch to 11h (normal)
+     * - Counter resets at weekly rest
+     */
+    private function dailyRestMinutes(array &$state): int
+    {
+        $rest = self::dailyRestFor($state['reducedRestCount']);
+
+        if ($rest === self::DAILY_REST_REDUCED) {
+            $state['reducedRestCount']++;
+        }
+
+        return $rest;
+    }
+
+    // ─── Private: Helpers ───────────────────────────────────────────
+
+    private function initDriverState(int $driverCount, int $initialBlockMinutes = 270, int $initialDailyMinutes = 540): array
+    {
+        $blockMin = max(1, min($initialBlockMinutes, self::DRIVING_BLOCK_MIN));
+        // A 0 stays 0: the day is used up, and {@see restBeforeDriving()} puts the rest first.
+        $dailyMin = max(0, min($initialDailyMinutes, self::DAILY_DRIVING_NORMAL));
+
+        if ($driverCount >= 2) {
+            return [
+                'blockRemaining' => (float) $blockMin,
+                'crewRemaining' => (int) ($dailyMin * self::CREW_MAX_DRIVING_MIN / self::DAILY_DRIVING_NORMAL),
+                'totalDrivenMin' => 0,
+                'breakCount' => 0,
+                'crewChangeCount' => 0,
+                'banWaitCount' => 0,
+                // Kept in step with the solo shape: a crew reaches the daily-rest counter too,
+                // through the ban-absorbed-into-rest path in {@see handleBans()}.
+                'dailyRestCount' => 0,
+                'totalRestMin' => 0,
+                'reducedRestCount' => 0,
+                'driver_count' => $driverCount,
+                'lastCoords' => null,
+                // The 21h program starts at the first move, see {@see crewProgramLeft()}.
+                'crewProgramUntil' => null,
+            ];
+        }
+
+        return [
+            'blockRemaining' => (float) $blockMin,
+            'dailyRemaining' => (float) $dailyMin,
+            'totalDrivenMin' => 0,
+            'breakCount' => 0,
+            'crewChangeCount' => 0,
+            'banWaitCount' => 0,
+            'dailyRestCount' => 0,
+            'totalRestMin' => 0,
+            'reducedRestCount' => 0,
+            'driver_count' => $driverCount,
+            'lastCoords' => null,
+        ];
+    }
+
+    private function emptyStats(int $driverCount = 1): array
+    {
+        return [
+            'total_driving_min' => 0,
+            'break_count' => 0,
+            'ban_wait_count' => 0,
+            'daily_rest_count' => 0,
+            'total_rest_min' => 0,
+            'driver_count' => $driverCount,
+        ];
+    }
+
+    /**
+     * Merge consecutive drive segments that share the same country and are adjacent
+     * (end of one = start of next) into a single segment for a cleaner itinerary.
+     */
+    private function mergeConsecutiveDrives(array $itinerary, int $driverCount = 1): array
+    {
+        if (count($itinerary) < 2) {
+            return $itinerary;
+        }
+
+        $merged = [];
+        $current = null;
+
+        foreach ($itinerary as $event) {
+            if ($event['type'] !== 'drive') {
+                if ($current !== null) {
+                    $this->pushWithBlockCap($merged, $current, $driverCount);
+                    $current = null;
+                }
+                $merged[] = $event;
+
+                continue;
+            }
+
+            if ($current === null) {
+                $current = $event;
+
+                continue;
+            }
+
+            // Merge if same country and adjacent in time
+            if (
+                $current['country'] === $event['country']
+                && $current['end']->equalTo($event['start'])
+            ) {
+                $current['end'] = $event['end'];
+                $current['duration_min'] += $event['duration_min'];
+            } else {
+                $this->pushWithBlockCap($merged, $current, $driverCount);
+                $current = $event;
+            }
+        }
+
+        if ($current !== null) {
+            $this->pushWithBlockCap($merged, $current, $driverCount);
+        }
+
+        return $merged;
+    }
+
+    /**
+     * Push a merged drive to the output array.
+     */
+    private function pushWithBlockCap(array &$merged, array $drive, int $driverCount): void
+    {
+        $merged[] = $drive;
+    }
+
+    /**
+     * Post-merge: enforce AETR 4h30 continuous driving limit for solo drivers.
+     * Inserts 45min breaks when cumulative driving since last break/rest exceeds 270 min.
+     * Daily rests and weekly rests reset the cumulative counter.
+     * Crew mode is exempt (20h limit handled by the simulator itself).
+     */
+    private function enforceBlockLimits(array $itinerary, int $driverCount): array
+    {
+        if (empty($itinerary)) {
+            return $itinerary;
+        }
+
+        $blockLimitMin = self::DRIVING_BLOCK_MIN;
+        $eventType = $driverCount >= 2 ? 'crew_change' : 'break_45min';
+        $eventDuration = $driverCount >= 2 ? self::CREW_CHANGE_PAUSE_MIN : self::BREAK_45_MIN;
+
+        $result = [];
+        $cumulativeDrive = 0.0;
+        $lastCoords = null;
+
+        foreach ($itinerary as $event) {
+            if ($event['type'] === 'drive') {
+                // Use actual time span (end-start) rather than duration_min
+                // to avoid cumulative precision loss from round() in the simulator.
+                $remaining = (float) $event['start']->diffInMinutes($event['end']);
+                $blockStart = $event['start']->copy();
+                $isForward = $event['start']->lessThan($event['end']);
+                $stepFn = $isForward ? 'addMinutes' : 'subMinutes';
+                $coords = $event['coords'] ?? $lastCoords;
+                $country = $event['country'] ?? null;
+                $lastCoords = $coords;
+
+                while ($remaining > 0.0001) {
+                    $available = $blockLimitMin - $cumulativeDrive;
+                    $chunk = min($remaining, $available);
+
+                    if ($chunk < 0.0001) {
+                        // Block limit reached — insert break or crew change
+                        $breakStart = $blockStart->copy();
+                        $blockStart = $breakStart->copy()->{$stepFn}($eventDuration);
+                        $result[] = [
+                            'type' => $eventType,
+                            'start' => $isForward ? $breakStart->copy() : $blockStart->copy(),
+                            'end' => $isForward ? $blockStart->copy() : $breakStart->copy(),
+                            'duration_min' => $eventDuration,
+                            'country' => null,
+                            'coords' => $coords,
+                            'note' => null,
+                        ];
+                        $cumulativeDrive = 0.0;
+
+                        continue;
+                    }
+
+                    $chunkEnd = $blockStart->copy()->{$stepFn}($chunk);
+                    // Skip chunks < 3 seconds — avoid "Condus 0min" noise
+                    if ($chunk >= 0.05) {
+                        $result[] = [
+                            'type' => 'drive',
+                            'start' => $isForward ? $blockStart->copy() : $chunkEnd->copy(),
+                            'end' => $isForward ? $chunkEnd->copy() : $blockStart->copy(),
+                            'duration_min' => round($chunk, 1),
+                            'country' => $country,
+                            'coords' => $coords,
+                            'note' => null,
+                        ];
+                    }
+                    $blockStart = $chunkEnd;
+                    $cumulativeDrive += $chunk;
+                    $remaining -= $chunk;
+                }
+            } else {
+                // Non-drive events pass through and reset cumulative drive
+                $result[] = $event;
+                if (in_array($event['type'], ['daily_rest', 'smart_daily_rest', 'weekly_rest', 'break_45min', 'crew_change', 'crew_rest'], true)) {
+                    $cumulativeDrive = 0.0;
+                }
+                if (! empty($event['coords'])) {
+                    $lastCoords = $event['coords'];
+                }
+            }
+        }
+
+        return $result;
+    }
+}
