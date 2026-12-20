@@ -444,16 +444,28 @@ class SimulatorScenariosTest extends TestCase
     }
 
     #[Test]
-    public function a_stopover_does_not_reset_the_driving_block(): void
+    public function a_stopover_of_45_minutes_resets_the_driving_block(): void
     {
         $bd = $this->makeBreakdown(totalKm: 400, avgSpeedKmh: 60.0, countrySlots: ['RO' => 400]);
 
         $result = $this->simulateWith($bd, [$this->stopover(199, 60)]);
 
+        $this->assertNull($this->firstOfType($result['itinerary'], 'break_45min'), 'A stay of 60 minutes is as good as a break: the 4h30 block starts from zero after the ramp');
+        // 400 min driven + 60 min at the ramp, no 45 min break.
+        $this->assertSame('2026-07-13 15:40', $result['eta']->format('Y-m-d H:i'));
+    }
+
+    #[Test]
+    public function a_stopover_under_45_minutes_does_not_reset_the_driving_block(): void
+    {
+        $bd = $this->makeBreakdown(totalKm: 400, avgSpeedKmh: 60.0, countrySlots: ['RO' => 400]);
+
+        $result = $this->simulateWith($bd, [$this->stopover(199, 44)]);
+
         $break = $this->firstOfType($result['itinerary'], 'break_45min');
-        $this->assertNotNull($break, 'Handling is not a break: the 4h30 block ends after another 70 minutes of driving');
-        // 200 min driven + 60 min at the ramp + 70 min driven = 13:30.
-        $this->assertSame('2026-07-13 13:30', Carbon::parse($break['start'])->format('Y-m-d H:i'));
+        $this->assertNotNull($break, 'Under 45 minutes handling is not a break: the 4h30 block ends after another 70 minutes of driving');
+        // 200 min driven + 44 min at the ramp + 70 min driven = 13:14.
+        $this->assertSame('2026-07-13 13:14', Carbon::parse($break['start'])->format('Y-m-d H:i'));
     }
 
     #[Test]

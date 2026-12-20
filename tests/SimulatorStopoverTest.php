@@ -7,6 +7,7 @@ use Carbon\CarbonInterface;
 use EuDrivingTime\DriverState;
 use EuDrivingTime\RoutePoint;
 use EuDrivingTime\Simulator;
+use EuDrivingTime\StayRest;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
@@ -60,12 +61,13 @@ class SimulatorStopoverTest extends TestCase
 
     /**
      * @param  array<int, array<string, mixed>>  $stopovers
+     * @param  list<RoutePoint>|null  $breakdown
      * @return array{eta: CarbonInterface, itinerary: array, stats: array}
      */
-    private function runWithStops(array $stopovers): array
+    private function runWithStops(array $stopovers, string $workWeekStart = '2026-07-07 08:49:00', ?array $breakdown = null): array
     {
         return $this->sim->simulateEta(
-            $this->makeBreakdown(),
+            $breakdown ?? $this->makeBreakdown(),
             1,
             Carbon::parse('2026-07-13 06:00:00'),
             [],
@@ -73,7 +75,7 @@ class SimulatorStopoverTest extends TestCase
             270,
             540,
             2700,
-            Carbon::parse('2026-07-07 08:49:00'),
+            Carbon::parse($workWeekStart),
             null,
             $stopovers,
         );
@@ -145,10 +147,13 @@ class SimulatorStopoverTest extends TestCase
      * The driver's state after the engine has gone through the stops. simulateLeg takes no stopovers, so the
      * forward core ({@see Simulator::runForward()}) is called directly, on its own working state.
      *
+     * Also returns the weekly deadline at the end, under the key `weeklyDeadline`.
+     *
      * @param  array<int, array<string, mixed>>  $stopovers
+     * @param  list<RoutePoint>|null  $breakdown
      * @return array<string, mixed>
      */
-    private function engineStateAfterStops(array $stopovers, int $reducedRestCount, int $driverCount = 1): array
+    private function engineStateAfterStops(array $stopovers, int $reducedRestCount, int $driverCount = 1, string $weeklyDeadline = '2026-07-20 06:00:00', ?array $breakdown = null): array
     {
         $engine = new ReflectionClass(Simulator::class);
 
@@ -157,11 +162,11 @@ class SimulatorStopoverTest extends TestCase
 
         $result = $engine->getMethod('runForward')->invoke(
             $this->sim,
-            $this->makeBreakdown(),
+            $breakdown ?? $this->makeBreakdown(),
             Carbon::parse('2026-07-13 06:00:00'),
             [],
             $state,
-            Carbon::parse('2026-07-20 06:00:00'),
+            Carbon::parse($weeklyDeadline),
             2700,
             $driverCount,
             [],
@@ -169,7 +174,7 @@ class SimulatorStopoverTest extends TestCase
             $stopovers,
         );
 
-        return $result['state'];
+        return $result['state'] + ['weeklyDeadline' => $result['weeklyDeadline']];
     }
 
     #[Test]
@@ -221,6 +226,96 @@ class SimulatorStopoverTest extends TestCase
         $this->assertSame(1, $this->engineStateAfterStops([$this->unloadStop(['minutes' => 660])], 1)['reducedRestCount']);
         $this->assertSame(2, $this->engineStateAfterStops([$this->unloadStop(['minutes' => 659])], 1)['reducedRestCount']);
         $this->assertSame(1, DriverState::fresh(1, reducedRestCount: 1)->afterStay(700)->reducedRestCount);
+    }
+
+    #[Test]
+    public function a_45_hour_stop_across_the_deadline_is_the_weekly_rest(): void
+    {
+        $stopovers = [$this->unloadStop(['minutes' => 2700])];
+
+        $result = $this->runWithStops($stopovers, '2026-07-07 08:49:00');
+
+        $this->assertSame([], $this->ofType($result['itinerary'], 'weekly_rest'));
+        $this->assertSame(0, $result['stats']['weekly_rest_count']);
+        $this->assertSame('2026-07-15 08:00:00', $result['eta']->format('Y-m-d H:i:s'));
+
+        $state = $this->engineStateAfterStops($stopovers, 2, 1, '2026-07-13 08:49:00');
+
+        $this->assertSame('2026-07-21 05:00:00', $state['weeklyDeadline']->format('Y-m-d H:i:s'));
+        $this->assertSame(0, $state['reducedRestCount']);
+        $this->assertSame(0, $state['weeklyRestCount'] ?? 0);
+    }
+
+    #[Test]
+    public function a_45_hour_stop_that_does_not_reach_the_deadline_moves_it(): void
+    {
+        $stopovers = [$this->unloadStop(['minutes' => 2700])];
+
+        $result = $this->runWithStops($stopovers, '2026-07-12 06:00:00');
+
+        $this->assertSame([], $this->ofType($result['itinerary'], 'weekly_rest'));
+        $this->assertSame('2026-07-15 08:00:00', $result['eta']->format('Y-m-d H:i:s'));
+
+        $state = $this->engineStateAfterStops($stopovers, 2, 1, '2026-07-18 06:00:00');
+
+        $this->assertSame(0, $state['reducedRestCount']);
+        $this->assertSame('2026-07-21 05:00:00', $state['weeklyDeadline']->format('Y-m-d H:i:s'));
+    }
+
+    #[Test]
+    public function a_ten_hour_stop_over_the_deadline_stays_a_daily_rest_and_the_weekly_one_follows(): void
+    {
+        $result = $this->runWithStops([$this->unloadStop(['minutes' => 600])], '2026-07-07 08:49:00');
+
+        $weeklyRests = $this->ofType($result['itinerary'], 'weekly_rest');
+
+        $this->assertCount(1, $weeklyRests);
+        $this->assertSame(2700, $weeklyRests[0]['duration_min']);
+        $this->assertSame('2026-07-13 18:00:00', $weeklyRests[0]['start']->format('Y-m-d H:i:s'));
+        $this->assertSame(1, $result['stats']['weekly_rest_count']);
+    }
+
+    #[Test]
+    public function waiting_until_the_until_time_counts_as_the_stay(): void
+    {
+        $withUntil = $this->engineStateAfterStops([$this->unloadStop(['minutes' => 120, 'until' => '2026-07-13 20:00:00'])], 0);
+        $withoutUntil = $this->engineStateAfterStops([$this->unloadStop(['minutes' => 120])], 0);
+
+        $this->assertSame(360.0, (float) $withUntil['dailyRemaining']);
+        $this->assertSame(0, $withUntil['reducedRestCount']);
+        $this->assertSame(240.0, (float) $withoutUntil['dailyRemaining']);
+    }
+
+    #[Test]
+    public function any_stay_of_45_minutes_resets_the_block(): void
+    {
+        $breakdown = $this->makeBreakdown(15);
+
+        $reset = $this->runWithStops([$this->unloadStop(['after_sequence' => 7, 'minutes' => 45])], '2026-07-12 06:00:00', $breakdown);
+        $short = $this->runWithStops([$this->unloadStop(['after_sequence' => 7, 'minutes' => 44])], '2026-07-12 06:00:00', $breakdown);
+
+        $this->assertSame([], $this->ofType($reset['itinerary'], 'break_45min'));
+        $this->assertSame('2026-07-13 13:45:00', $reset['eta']->format('Y-m-d H:i:s'));
+        $this->assertCount(1, $this->ofType($short['itinerary'], 'break_45min'));
+        $this->assertSame('2026-07-13 14:29:00', $short['eta']->format('Y-m-d H:i:s'));
+    }
+
+    #[Test]
+    public function the_thresholds_of_the_daily_rest_at_a_stop(): void
+    {
+        $this->assertSame(StayRest::None, Simulator::restOfStay(44, 0, 2700, 1));
+        $this->assertSame(StayRest::Break, Simulator::restOfStay(45, 0, 2700, 1));
+        $this->assertSame(StayRest::Break, Simulator::restOfStay(539, 0, 2700, 1));
+        $this->assertSame(StayRest::ReducedDaily, Simulator::restOfStay(540, 0, 2700, 1));
+        $this->assertSame(StayRest::ReducedDaily, Simulator::restOfStay(659, 0, 2700, 1));
+        $this->assertSame(StayRest::Daily, Simulator::restOfStay(660, 0, 2700, 1));
+        $this->assertSame(StayRest::Break, Simulator::restOfStay(659, 3, 2700, 1));
+        $this->assertSame(StayRest::Daily, Simulator::restOfStay(660, 3, 2700, 1));
+        $this->assertSame(StayRest::Daily, Simulator::restOfStay(2699, 0, 2700, 1));
+        $this->assertSame(StayRest::Weekly, Simulator::restOfStay(2700, 0, 2700, 1));
+        $this->assertSame(StayRest::Daily, Simulator::restOfStay(540, 0, 2700, 2));
+        $this->assertSame(StayRest::Break, Simulator::restOfStay(539, 0, 2700, 2));
+        $this->assertSame(StayRest::None, Simulator::restOfStay(44, 0, 2700, 2));
     }
 
     /**

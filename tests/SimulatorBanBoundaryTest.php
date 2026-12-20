@@ -86,9 +86,10 @@ class SimulatorBanBoundaryTest extends TestCase
         $this->assertSame('06:00', $drives[0]['start']->format('H:i'));
         $this->assertSame('08:00', $drives[0]['end']->format('H:i'));
 
-        // 120 min before the ban + 150 min after it fill the 270 min block (the 60 min ban wait is not a break),
-        // then the 45 min break, then the last 30 min: 09:00 + 150 = 11:30, + 45 = 12:15, + 30 = 12:45.
-        $this->assertSame('2026-07-06 12:45', $result['eta']->format('Y-m-d H:i'));
+        // The 60 min ban wait resets the block like any stay of 45 minutes: 120 min before the ban, then
+        // 180 min after it, no break: 09:00 + 180 = 12:00.
+        $this->assertSame([], $this->eventsOfType($result['itinerary'], 'break_45min'));
+        $this->assertSame('2026-07-06 12:00', $result['eta']->format('Y-m-d H:i'));
     }
 
     #[Test]
@@ -105,7 +106,8 @@ class SimulatorBanBoundaryTest extends TestCase
         $this->assertCount(1, $banWaits, implode(', ', $this->describe($result['itinerary'])));
         $this->assertSame('08:00', $banWaits[0]['start']->format('H:i'));
         $this->assertSame('09:00', $banWaits[0]['end']->format('H:i'));
-        $this->assertSame('2026-07-06 12:45', $result['eta']->format('Y-m-d H:i'));
+        $this->assertSame([], $this->eventsOfType($result['itinerary'], 'break_45min'));
+        $this->assertSame('2026-07-06 12:00', $result['eta']->format('Y-m-d H:i'));
     }
 
     #[Test]

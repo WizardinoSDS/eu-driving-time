@@ -125,7 +125,11 @@ box means unbounded). A point without coordinates is treated as inside. The libr
 you supply the bans for the days and countries you care about.
 
 A ban of 8 hours or more is turned into a daily rest (`smart_daily_rest`) by design, because a driver
-stopped that long rests anyway; if the driver has just taken a rest, the ban stays a plain `ban_wait`.
+stopped that long rests anyway; if the driver has just taken a rest (a rest event, or a stop that counts as
+a rest, see `$stopovers`), the ban stays a plain `ban_wait`. Bans that touch are judged together: waits that
+touch each other and add up to 8 hours or more become one rest, which starts where the first wait started and
+is rounded up to the minute. Any wait of 45 minutes or more (touching waits added together) also resets the
+4 h 30 driving block, like a break.
 
 ### `$stopovers`
 
@@ -148,13 +152,22 @@ Stops along the way (loading, unloading, a ramp, a ferry): the clock runs but no
 ```
 
 `until` is parsed with `Carbon::parse()`, so give it an explicit UTC offset; without one it is read in
-PHP's default timezone. A stop whose `minutes` is 540 or more counts as a daily rest and resets the daily
-limits; a stop that only reaches 9 h because `until` stretches it does not. A stop shorter than 11 h uses up
-one of the three reduced rests of a solo driver, the same as `DriverState::afterStay()`; a stop of 11 h or
-more rests the driver without using one, and a stop as long as the weekly rest gives them all back.
+PHP's default timezone.
 
-A stop that carries the clock across the weekly deadline is followed by exactly one weekly rest (with `resets_crew`
-the weekly clock restarts instead, so none is due).
+A stop is a stay, and one rule decides what it amounts to, by its whole duration (`until` included, so a ferry
+that waits until its departure counts for the full wait). It is the same rule as `DriverState::afterStay()`
+(see `Simulator::restOfStay()` and the `StayRest` enum):
+
+| Stay | Effect |
+| --- | --- |
+| under 45 min | nothing changes |
+| 45 min up to the daily rest due | counts as the 45 min break: the 4 h 30 block starts from zero; the day and the reduced rests stay as they were |
+| the daily rest due (9 h for a crew, and for a solo driver while he has reduced rests left; else 11 h) | a daily rest: the day is refilled; a solo driver's stay under 11 h uses up one of the three reduced rests |
+| as long as the weekly rest | the weekly rest: the day is refilled, the reduced rests are given back, and the weekly deadline moves to its end + 144 h |
+
+A stop that carries the clock across the weekly deadline without being a weekly rest itself is followed by
+exactly one weekly rest. A stop as long as the weekly rest is that rest: nothing is added after it. With
+`resets_crew` the weekly clock restarts instead, so none is due.
 
 ### Result
 
@@ -196,7 +209,7 @@ convert to and from arrays with `toArray()` and `fromArray()`.
 | Rule | Value |
 | --- | --- |
 | Continuous driving block | 4 h 30 (270 min) |
-| Break after a block | 45 min |
+| Break after a block | 45 min. Any stay of 45 min or more (a stop, a ban wait) counts as a break and starts a new block |
 | Daily driving | 9 h (540 min), driven to the last minute: the daily rest does not come for the last 15 minutes. The 10 h extended day allowed by the regulation (twice a week) is not applied: days are planned at 9 h |
 | Daily rest | 11 h normal, 9 h reduced, at most 3 reduced rests between weekly rests |
 | Weekly rest | 45 h (2700 min) by default; pass `weeklyRestMinutes: 1440` for a reduced 24 h rest |

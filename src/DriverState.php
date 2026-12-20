@@ -279,25 +279,40 @@ final class DriverState
     }
 
     /**
-     * The state of the driver after standing still for `$stayMin`: rested when the stay is at least the
-     * daily rest the simulator would give him ({@see dailyRestMinutes()}), unchanged when it is shorter, and
-     * with the reduced rests given back when the stay is a whole weekly rest ({@see afterWeeklyRest()}).
+     * The state of the driver after standing still for `$stayMin`, by the one rule the simulator applies at a
+     * planned stop ({@see Simulator::restOfStay()}): rested when the stay is at least the daily rest he is due
+     * (9h while he has reductions left or in a crew, 11h after), unchanged when it is shorter than 45 minutes,
+     * with only the 4h30 block back to full when it is 45 minutes or more but shorter than the daily rest (day, crew
+     * window and reductions as they were), and with the reduced rests given back when the stay is a whole weekly rest.
      *
-     * A stay of a full 11h daily rest or more rests him without using up a reduction: only a stay shorter than
-     * that (9h to just under 11h) counts as a reduced rest.
+     * Only a solo driver's stay of 9h to just under 11h, taken while a 9h rest is due, uses up a reduction; a full
+     * 11h or more rests him without. The weekly deadline is not moved here (this state does not know when the stay
+     * ends): the caller that tracks it moves it after a weekly stay.
      *
-     * The one rule for "he waited long enough at the gate to have had his night": a planner that chains
-     * legs asks it, so the 9h / 11h choice lives in a single place.
+     * A planner that chains legs asks this, so the 9h / 11h choice lives in a single place.
      */
     public function afterStay(int $stayMin): self
     {
-        return match (true) {
-            $stayMin >= $this->weeklyRestMinutes => $this->afterWeeklyRest(),
-            $stayMin >= $this->dailyRestMinutes() => $this->afterRest(
-                $this->driverCount < 2 && $this->dailyRestMinutes() === Simulator::DAILY_REST_REDUCED && $stayMin < Simulator::DAILY_REST_NORMAL,
-            ),
-            default => $this,
+        return match (Simulator::restOfStay($stayMin, $this->reducedRestCount, $this->weeklyRestMinutes, $this->driverCount)) {
+            StayRest::None => $this,
+            StayRest::Break => $this->withFullBlock(),
+            StayRest::Daily => $this->afterRest(false),
+            StayRest::ReducedDaily => $this->afterRest(true),
+            StayRest::Weekly => $this->afterWeeklyRest(),
         };
+    }
+
+    /**
+     * The same state after a break of 45 minutes or more that is not a rest: the 4h30 block is full again,
+     * everything else is as it was.
+     */
+    private function withFullBlock(): self
+    {
+        return new self(
+            $this->driverCount, (float) Simulator::DRIVING_BLOCK_MIN, $this->dailyRemainingMin, $this->crewRemainingMin,
+            $this->reducedRestCount, $this->weeklyDeadline, $this->weeklyRestMinutes, $this->lastLat, $this->lastLng,
+            $this->endedOnRest, $this->crewProgramUntil,
+        );
     }
 
     /**

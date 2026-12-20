@@ -79,7 +79,7 @@ class SimulatorOverlappingBansTest extends TestCase
         $result = $this->simulator->simulateEta($this->route(300), 1, $this->at('06:00'), ['DE' => $bans]);
 
         $this->assertNoDriveInsideBans($result['itinerary'], $bans);
-        $this->assertSame($this->at('13:45')->timestamp, $result['eta']->timestamp);
+        $this->assertSame($this->at('13:00')->timestamp, $result['eta']->timestamp);
         $waits = array_values(array_filter($result['itinerary'], fn (array $e): bool => $e['type'] === 'ban_wait'));
         $this->assertCount(2, $waits);
         $this->assertSame($this->at('10:00')->timestamp, $waits[1]['end']->timestamp);
@@ -128,7 +128,7 @@ class SimulatorOverlappingBansTest extends TestCase
         $result = $this->simulator->simulateEtd($this->route(300), $this->at('11:00'), ['DE' => $bans]);
 
         $this->assertNoDriveInsideBans($result['itinerary'], $bans);
-        $this->assertSame($this->at('03:15')->timestamp, $result['etd']->timestamp);
+        $this->assertSame($this->at('04:00')->timestamp, $result['etd']->timestamp);
     }
 
     #[Test]

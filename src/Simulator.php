@@ -644,15 +644,25 @@ class Simulator
     /**
      * Waits at the stops reached after driving the given row.
      *
-     * Handling is not driving: the clock runs, but the day's driving and the 4h30 block stay as they were.
+     * Handling is not driving: the clock runs and the day's driving stays as it was.
      * The stop's own row may be missing once the route has been thinned, so the stop is taken at the
      * first row from there on; arrival at the stop stays before it, not after.
      *
      * A train or ferry crossing is a stop with `until`: the clock runs to the later of the end of the
-     * minutes and `until`. With `resets_crew` the trailer leaves on another truck, so the crew here
-     * starts from zero after it: daily limits, reduced rests and the weekly deadline, which runs from
-     * the end of the crossing. The deadline is the caller's, not a copy: the weekly rest inserted by an
-     * ordinary stop moves it too, so the next rows do not ask for another one on the old deadline.
+     * minutes and `until`, and the stay is counted on that stretched duration, not on `minutes`.
+     *
+     * The rule for a stay is in one place, decided by {@see restOfStay()} (the same as in
+     * {@see DriverState::afterStay()}): any stay of 45 minutes or more (ramp, wait, ferry, `until`) resets the
+     * 4h30 block; a whole or reduced daily rest refills the day too, a reduced one uses up a reduction, and one of
+     * the weekly rest's length is the weekly rest. That gives the reductions back and moves the deadline to its end
+     * + 144h before {@see enforceWeeklyRest()}: a 45h stop across the deadline does not call for another rest
+     * after it, and one that did not reach it moves it. It does not raise `weeklyRestCount`, which counts only the
+     * rests the simulator inserts.
+     *
+     * With `resets_crew` the trailer leaves on another truck, so the crew here starts from zero after it:
+     * daily limits, reduced rests and the weekly deadline, which runs from the end of the crossing. The deadline is
+     * the caller's, not a copy: the weekly rest inserted by an ordinary stop moves it too, so the next rows do not
+     * ask for another one on the old deadline.
      *
      * @param  list<array{after_sequence: int, minutes: int, type: string, stop_id?: int, stop_sequence?: int, until?: string, resets_crew?: bool, note?: string}>  $stopovers  Consumed in place (each handled stop is removed from the list)
      * @param  array<string, mixed>  $state
@@ -690,12 +700,29 @@ class Simulator
                 'note' => $stop['note'] ?? 'Stop handling',
             ];
 
-            /* A stand-still as long as a daily rest is the rest itself: after 15h at a ramp the driver does
-               not wait another 9h, just like the long driving bans in {@see handleBans()}. For a crew,
-               without this the 21h program kept running through the stop and demanded a rest right after it. */
-            if ((int) $stop['minutes'] >= self::DAILY_REST_REDUCED) {
-                $this->resetTachographLimits($state, $driverCount);
-                $this->countStopoverRest((int) $stop['minutes'], $weeklyRestMinutes, $state, $driverCount);
+            $stayRest = self::restOfStay($duration, (int) $state['reducedRestCount'], $weeklyRestMinutes, $driverCount);
+            $state['stayRestEndTs'] = in_array($stayRest, [StayRest::Daily, StayRest::ReducedDaily, StayRest::Weekly], true)
+                ? $end->timestamp
+                : null;
+
+            switch ($stayRest) {
+                case StayRest::None:
+                    break;
+                case StayRest::Break:
+                    $state['blockRemaining'] = self::DRIVING_BLOCK_MIN;
+                    break;
+                case StayRest::Daily:
+                    $this->resetTachographLimits($state, $driverCount);
+                    break;
+                case StayRest::ReducedDaily:
+                    $this->resetTachographLimits($state, $driverCount);
+                    $this->countReducedRest($state);
+                    break;
+                case StayRest::Weekly:
+                    $this->resetTachographLimits($state, $driverCount);
+                    $state['reducedRestCount'] = 0;
+                    $weeklyDeadline = $end->copy()->addMinutes(self::WEEKLY_WORK_LIMIT_MIN);
+                    break;
             }
 
             if (! empty($stop['resets_crew'])) {
@@ -711,24 +738,45 @@ class Simulator
     }
 
     /**
-     * Counts the rest a stop that reset the day gives, the way {@see DriverState::afterStay()} does: a stop as
-     * long as a weekly rest gives the reductions back; a shorter one uses up a 9h reduction only for a solo
-     * driver, only while he has reductions left ({@see dailyRestMinutes()}) and only under 11h: a stay as long
-     * as a whole daily rest uses up nothing. A crew keeps no count.
+     * The one rule for "the stop is a rest", read by the simulator ({@see stopoversAt()}) and by
+     * {@see DriverState::afterStay()}.
+     *
+     * A stay as long as a weekly rest is the weekly rest. Otherwise the daily rest due is 9h for a crew, and for a
+     * solo driver while he has reductions left ({@see dailyRestFor()}), 11h after the third: a stay of at least that
+     * refills the day. Only a solo driver, only with a 9h rest due and only under 11h uses up a reduction; a stay of
+     * 11h or more, or a crew's, uses up nothing. A stay under the daily rest due but of at least 45 minutes is just
+     * the 45 minute break ({@see StayRest::Break}): the 4h30 block starts from zero, everything else stays. Under 45
+     * minutes nothing changes.
+     */
+    public static function restOfStay(int $stayMin, int $reducedRestCount, int $weeklyRestMinutes, int $driverCount): StayRest
+    {
+        if ($stayMin >= $weeklyRestMinutes) {
+            return StayRest::Weekly;
+        }
+
+        $due = $driverCount >= 2 ? self::DAILY_REST_REDUCED : self::dailyRestFor($reducedRestCount);
+
+        if ($stayMin < self::BREAK_45_MIN) {
+            return StayRest::None;
+        }
+
+        if ($stayMin < $due) {
+            return StayRest::Break;
+        }
+
+        return $driverCount < 2 && $due === self::DAILY_REST_REDUCED && $stayMin < self::DAILY_REST_NORMAL
+            ? StayRest::ReducedDaily
+            : StayRest::Daily;
+    }
+
+    /**
+     * Use up one of the three 9h reductions allowed between two weekly rests.
      *
      * @param  array<string, mixed>  $state
      */
-    private function countStopoverRest(int $stayMinutes, int $weeklyRestMinutes, array &$state, int $driverCount): void
+    private function countReducedRest(array &$state): void
     {
-        if ($stayMinutes >= $weeklyRestMinutes) {
-            $state['reducedRestCount'] = 0;
-
-            return;
-        }
-
-        if ($driverCount < 2 && $stayMinutes < self::DAILY_REST_NORMAL) {
-            $this->dailyRestMinutes($state);
-        }
+        $state['reducedRestCount']++;
     }
 
     /**
@@ -961,9 +1009,14 @@ class Simulator
     /**
      * Wait out the first ban that holds the clock, if any.
      *
-     * A ban of 8h or more becomes a rest. The 9h reduction is counted only once the length of the rest is known
-     * and only under 11h, as at stopovers ({@see countStopoverRest()}); a rest of 24h or more is a weekly rest and
-     * is counted only as that, not as a daily one too.
+     * A wait touching the one before it is judged together with it ({@see contiguousBanWaits()}): when it and the
+     * wait still to come add up to 8h or more, and the driver did not rest right before (a rest, a stop that is a
+     * rest by {@see restOfStay()}, or `$enteredRested` when no event comes before them), the touching waits are
+     * replaced by a single rest that starts where the first one started. Its length is rounded up to the minute, so
+     * no seconds of waiting are left after it. The 9h reduction is counted only once the length of the rest is known
+     * and only under 11h, as at stops; a rest of 24h or more is a weekly rest and is counted only as that.
+     *
+     * A wait of 45 minutes or more (touching ones included) resets the 4h30 block, like any stay of 45 minutes.
      *
      * @param  'fwd'|'bwd'  $direction
      * @param  array  $bansByCountry  Pre-computed bans indexed by country with start_ts/end_ts + Carbon refs
@@ -1003,17 +1056,21 @@ class Simulator
                 : ($clockTs > $startTs && $clockTs <= $endTs);
             if ($insideBan) {
                 $targetEdge = ($direction === 'fwd' ? $ban['end'] : $ban['start'])->copy()->setTimezone($clock->getTimezone());
-                $remainingWaitH = abs($clockTs - $targetEdge->timestamp) / 3600;
+                $remainingWaitSec = abs($clockTs - $targetEdge->timestamp);
+                $contiguous = $this->contiguousBanWaits($direction, $itinerary, $clock);
+                $totalWaitSec = (int) round($contiguous['minutes'] * 60) + $remainingWaitSec;
 
-                if ($remainingWaitH >= self::SMART_PAUSE_THRESHOLD_H) {
-                    // Don't convert to rest if driver ALREADY rested — avoid back-to-back rests.
+                if ($totalWaitSec >= self::SMART_PAUSE_THRESHOLD_H * 3600) {
+                    // Don't convert to rest if the driver ALREADY rested — avoid back-to-back rests.
                     // At a leg boundary the itinerary is empty, so $enteredRested carries the
                     // "previous leg ended on a rest" signal across the split.
-                    $lastEvent = end($itinerary);
-                    $alreadyRested = ($lastEvent && in_array($lastEvent['type'] ?? '', ['daily_rest', 'smart_daily_rest', 'weekly_rest', 'crew_rest'], true))
-                        || ($itinerary === [] && $enteredRested);
+                    $alreadyRested = $contiguous['before'] !== null
+                        ? $this->isRestEvent($contiguous['before'], $state)
+                        : $enteredRested;
+
                     if (! $alreadyRested) {
-                        $waitMin = (int) round($remainingWaitH * 60);
+                        $totalWaitH = $totalWaitSec / 3600;
+                        $waitMin = (int) ceil($totalWaitSec / 60);
                         $baseRestMin = $driverCount >= 2
                             ? self::DAILY_REST_REDUCED
                             : self::dailyRestFor($state['reducedRestCount']);
@@ -1022,24 +1079,34 @@ class Simulator
                         // Cap at configured weekly rest duration to avoid absurd rests
                         $restMin = (int) min(max($baseRestMin, $waitMin), $weeklyRestMinutes);
 
+                        $restAnchor = $clock;
+                        if ($contiguous['count'] > 0) {
+                            $absorbed = array_splice($itinerary, -$contiguous['count']);
+                            $restAnchor = $direction === 'fwd' ? $absorbed[0]['start'] : $absorbed[0]['end'];
+                            foreach ($absorbed as $wait) {
+                                $state['totalRestMin'] -= $wait['duration_min'];
+                            }
+                            $state['banWaitCount'] -= $contiguous['count'];
+                        }
+
                         if ($driverCount < 2 && $restMin < self::DAILY_REST_NORMAL) {
-                            $this->dailyRestMinutes($state);
+                            $this->countReducedRest($state);
                         }
 
                         $afterRest = $direction === 'fwd'
-                            ? $clock->copy()->addMinutes($restMin)
-                            : $clock->copy()->subMinutes($restMin);
+                            ? $restAnchor->copy()->addMinutes($restMin)
+                            : $restAnchor->copy()->subMinutes($restMin);
 
                         $restType = $restMin >= 1440 ? 'weekly_rest' : 'smart_daily_rest';
                         $itinerary[] = [
                             'type' => $restType,
-                            'start' => $direction === 'fwd' ? $clock->copy() : $afterRest->copy(),
-                            'end' => $direction === 'fwd' ? $afterRest->copy() : $clock->copy(),
+                            'start' => $direction === 'fwd' ? $restAnchor->copy() : $afterRest->copy(),
+                            'end' => $direction === 'fwd' ? $afterRest->copy() : $restAnchor->copy(),
                             'duration_min' => $restMin,
                             'country' => $country,
                             'coords' => $state['lastCoords'],
                             'note' => $restMin > $baseRestMin
-                                ? 'Driving ban '.round($remainingWaitH, 1).'h absorbed into rest'
+                                ? 'Driving ban '.round($totalWaitH, 1).'h absorbed into rest'
                                 : 'Driving ban ≥8h converted to daily rest',
                         ];
 
@@ -1075,11 +1142,71 @@ class Simulator
                 $state['banWaitCount']++;
                 $state['totalRestMin'] += $waitMin;
 
+                if ($totalWaitSec >= self::BREAK_45_MIN * 60) {
+                    $state['blockRemaining'] = self::DRIVING_BLOCK_MIN;
+                }
+
                 return $targetEdge->copy();
             }
         }
 
         return null;
+    }
+
+    /**
+     * The `ban_wait` events at the tail of the itinerary that touch the clock, with no gap between them.
+     *
+     * Going forward the tail is in chronological order: the last one ends at the clock, the one before it ends where
+     * this one starts. Going backward the tail is in reverse order: the last one starts at the clock, the one before it
+     * starts where this one ends. `before` is the event before them in the itinerary (going backward, the one after
+     * them in time), which decides whether the driver has just rested; `null` when the itinerary holds nothing but
+     * waits.
+     *
+     * @param  'fwd'|'bwd'  $direction
+     * @param  list<array<string, mixed>>  $itinerary
+     * @return array{count: int, minutes: float, before: array<string, mixed>|null}
+     */
+    private function contiguousBanWaits(string $direction, array $itinerary, CarbonInterface $clock): array
+    {
+        $count = 0;
+        $seconds = 0;
+        $joinTs = $clock->timestamp;
+
+        for ($i = count($itinerary) - 1; $i >= 0; $i--) {
+            $event = $itinerary[$i];
+            $startTs = $event['start']->timestamp;
+            $endTs = $event['end']->timestamp;
+
+            if (($event['type'] ?? '') !== 'ban_wait' || ($direction === 'fwd' ? $endTs : $startTs) !== $joinTs) {
+                break;
+            }
+
+            $joinTs = $direction === 'fwd' ? $startTs : $endTs;
+            $seconds += $endTs - $startTs;
+            $count++;
+        }
+
+        return [
+            'count' => $count,
+            'minutes' => $seconds / 60,
+            'before' => $i >= 0 ? $itinerary[$i] : null,
+        ];
+    }
+
+    /**
+     * Whether the event is a rest: one the simulator inserted, or a planned stop that {@see restOfStay()} counted as a
+     * daily or weekly rest ({@see stopoversAt()} keeps the end of the last such stop in `stayRestEndTs`).
+     *
+     * @param  array<string, mixed>  $event
+     * @param  array<string, mixed>  $state
+     */
+    private function isRestEvent(array $event, array $state): bool
+    {
+        if (in_array($event['type'] ?? '', ['daily_rest', 'smart_daily_rest', 'weekly_rest', 'crew_rest'], true)) {
+            return true;
+        }
+
+        return isset($state['stayRestEndTs']) && $event['end']->timestamp === $state['stayRestEndTs'];
     }
 
     /**
