@@ -30,6 +30,7 @@ final class DriverState
      * @param  float|null  $lastLng  Last known longitude
      * @param  bool  $endedOnRest  Whether the previous leg ended on a rest (suppresses back-to-back rest conversion of an entry ban)
      * @param  int|null  $crewProgramUntil  Crew: timestamp at which the 21h program ends; null = from the first move
+     * @param  int|null  $soloProgramUntil  Solo: timestamp at which the 13/15h program ends; null = from the first move
      */
     private function __construct(
         public readonly int $driverCount,
@@ -43,6 +44,7 @@ final class DriverState
         public readonly ?float $lastLng,
         public readonly bool $endedOnRest = false,
         public readonly ?int $crewProgramUntil = null,
+        public readonly ?int $soloProgramUntil = null,
     ) {}
 
     /**
@@ -83,6 +85,7 @@ final class DriverState
      * @param  float|null  $dailyRemainingMin  Minutes left today (solo; defaults to full)
      * @param  float|null  $crewRemainingMin  Minutes left in the 30h crew window (crew; defaults to full)
      * @param  int|null  $crewProgramUntil  Crew: timestamp at which the 21h program ends; null = from the first move
+     * @param  int|null  $soloProgramUntil  Solo: timestamp at which the 13/15h program ends; null = from the first move
      */
     public static function resuming(
         int $driverCount,
@@ -94,6 +97,7 @@ final class DriverState
         int $weeklyRestMinutes = 2700,
         bool $endedOnRest = false,
         ?int $crewProgramUntil = null,
+        ?int $soloProgramUntil = null,
     ): self {
         if ($driverCount >= 2) {
             return new self(
@@ -122,6 +126,7 @@ final class DriverState
             lastLat: null,
             lastLng: null,
             endedOnRest: $endedOnRest,
+            soloProgramUntil: $soloProgramUntil,
         );
     }
 
@@ -168,6 +173,7 @@ final class DriverState
             lastLat: $lat,
             lastLng: $lng,
             endedOnRest: $endedOnRest,
+            soloProgramUntil: isset($state['soloProgramUntil']) ? (int) $state['soloProgramUntil'] : null,
         );
     }
 
@@ -218,6 +224,7 @@ final class DriverState
             'reducedRestCount' => $this->reducedRestCount,
             'driver_count' => 1,
             'lastCoords' => $coords,
+            'soloProgramUntil' => $this->soloProgramUntil,
         ];
     }
 
@@ -244,7 +251,7 @@ final class DriverState
 
     /**
      * The rested state with the reduced-rest counter at `$reducedRestCount`: block, day (or the crew's window) full,
-     * crew program cleared, ended on a rest. Everything else is carried as it is, not through {@see toArray()},
+     * crew and solo programs cleared, ended on a rest. Everything else is carried as it is, not through {@see toArray()},
      * which rounds the minutes and writes the deadline as text.
      */
     private function restedWith(int $reducedRestCount): self
@@ -263,6 +270,7 @@ final class DriverState
             lastLng: $this->lastLng,
             endedOnRest: true,
             crewProgramUntil: null,
+            soloProgramUntil: null,
         );
     }
 
@@ -311,7 +319,7 @@ final class DriverState
         return new self(
             $this->driverCount, (float) Simulator::DRIVING_BLOCK_MIN, $this->dailyRemainingMin, $this->crewRemainingMin,
             $this->reducedRestCount, $this->weeklyDeadline, $this->weeklyRestMinutes, $this->lastLat, $this->lastLng,
-            $this->endedOnRest, $this->crewProgramUntil,
+            $this->endedOnRest, $this->crewProgramUntil, $this->soloProgramUntil,
         );
     }
 
@@ -324,7 +332,7 @@ final class DriverState
         return new self(
             $this->driverCount, $this->blockRemainingMin, $this->dailyRemainingMin, $this->crewRemainingMin,
             $this->reducedRestCount, $deadline, $this->weeklyRestMinutes, $this->lastLat, $this->lastLng,
-            $this->endedOnRest, $this->crewProgramUntil,
+            $this->endedOnRest, $this->crewProgramUntil, $this->soloProgramUntil,
         );
     }
 
@@ -365,6 +373,7 @@ final class DriverState
             $this->weeklyRestMinutes,
             $this->endedOnRest ? 'r' : 'm',
             $this->crewProgramUntil ?? '-',
+            $this->soloProgramUntil ?? '-',
         ]);
     }
 
@@ -385,6 +394,7 @@ final class DriverState
         return new self(
             $this->driverCount, $block, $daily, $crew, $this->reducedRestCount, $this->weeklyDeadline,
             $this->weeklyRestMinutes, $this->lastLat, $this->lastLng, $this->endedOnRest, $this->crewProgramUntil,
+            $this->soloProgramUntil,
         );
     }
 
@@ -413,6 +423,7 @@ final class DriverState
             lastLng: isset($data['last_lng']) ? (float) $data['last_lng'] : null,
             endedOnRest: (bool) ($data['ended_on_rest'] ?? false),
             crewProgramUntil: isset($data['crew_program_until']) ? Carbon::parse($data['crew_program_until'])->getTimestamp() : null,
+            soloProgramUntil: isset($data['solo_program_until']) ? Carbon::parse($data['solo_program_until'])->getTimestamp() : null,
         );
     }
 
@@ -433,6 +444,7 @@ final class DriverState
             'last_lng' => $this->lastLng,
             'ended_on_rest' => $this->endedOnRest,
             'crew_program_until' => $this->crewProgramUntil !== null ? Carbon::createFromTimestamp($this->crewProgramUntil)->toIso8601String() : null,
+            'solo_program_until' => $this->soloProgramUntil !== null ? Carbon::createFromTimestamp($this->soloProgramUntil)->toIso8601String() : null,
         ];
     }
 }

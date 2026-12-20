@@ -58,6 +58,21 @@ class Simulator
 
     public const CREW_CHANGE_PAUSE_MIN = 5;     // 5 min driver swap pause every 4.5h block
 
+    // ─── Solo daily program (561/2006 art. 8(2)) ─────────────────────
+
+    /**
+     * The 24h window in which a solo driver must start the daily rest, counted from the end of the one before.
+     */
+    public const DAILY_WINDOW_MIN = 1440;
+
+    /**
+     * The longest solo program: 15h, when a reduced 9h rest follows (24h - 9h). After the third reduction an 11h rest
+     * follows, so the program is 13h ({@see soloProgramFor()}). Everything the driver spends time on (ramp, ban,
+     * breaks) counts against it, as against {@see CREW_PROGRAM_MIN}: a day of 9h driving does not guarantee the
+     * rest starts in time.
+     */
+    public const SOLO_PROGRAM_MAX_MIN = 900;
+
     public const WEEKLY_WORK_LIMIT_MIN = 8640;  // 6 x 24h = 144h max between weekly rests (EU 561/2006)
 
     /**
@@ -73,6 +88,15 @@ class Simulator
     public static function dailyRestFor(int $reducedRestCount): int
     {
         return $reducedRestCount < self::MAX_REDUCED_DAILY_RESTS ? self::DAILY_REST_REDUCED : self::DAILY_REST_NORMAL;
+    }
+
+    /**
+     * The solo driver's daily program, in minutes: the 24h window minus the rest that follows. 15h while he has
+     * reductions left (a 9h rest follows), 13h after the third (an 11h rest follows).
+     */
+    public static function soloProgramFor(int $reducedRestCount): int
+    {
+        return self::DAILY_WINDOW_MIN - self::dailyRestFor($reducedRestCount);
     }
 
     /**
@@ -94,6 +118,7 @@ class Simulator
      *                                                                                                                           Stops along the way: after the point `after_sequence` the truck stands still for `minutes` (ramp, loading, ...)
      * @param  int|null  $crewDriveMinutes  Crew: combined driving left today for both drivers; null = derived from `$initialDailyMinutes`
      * @param  int|null  $crewProgramMinutes  Crew: what is left of the 21h program; null = the full program from the first move
+     * @param  int|null  $soloProgramMinutes  Solo: what is left of the 13/15h program, cut to 0–{@see SOLO_PROGRAM_MAX_MIN}; null = the full program from the first move
      * @return array{eta: CarbonInterface, itinerary: array, stats: array}
      */
     public function simulateEta(
@@ -110,6 +135,7 @@ class Simulator
         array $stopovers = [],
         ?int $crewDriveMinutes = null,
         ?int $crewProgramMinutes = null,
+        ?int $soloProgramMinutes = null,
     ): array {
         $remaining = array_values(array_filter(
             $this->sortedBySequence($points),
@@ -135,6 +161,10 @@ class Simulator
 
             $state['crewProgramUntil'] = $crewProgramMinutes !== null
                 ? $clock->copy()->addMinutes(max(0, min($crewProgramMinutes, self::CREW_PROGRAM_MIN)))->getTimestamp()
+                : null;
+        } else {
+            $state['soloProgramUntil'] = $soloProgramMinutes !== null
+                ? $clock->copy()->addMinutes(max(0, min($soloProgramMinutes, self::SOLO_PROGRAM_MAX_MIN)))->getTimestamp()
                 : null;
         }
 
@@ -481,7 +511,8 @@ class Simulator
                 $maxChunk = $toDrive;
                 $programLeft = INF;
                 if ($driverCount < 2) {
-                    $maxChunk = min($maxChunk, $state['blockRemaining'], $state['dailyRemaining']);
+                    $programLeft = $this->soloProgramLeft($state, $clock);
+                    $maxChunk = min($maxChunk, $state['blockRemaining'], $state['dailyRemaining'], $programLeft);
                 } else {
                     $programLeft = $this->crewProgramLeft($state, $clock);
                     $maxChunk = min($maxChunk, $state['blockRemaining'], $state['crewRemaining'], $programLeft);
@@ -524,8 +555,9 @@ class Simulator
                         continue;
                     }
 
-                    // The day is used up: the daily rest comes before the block, with the same 9h / 11h choice.
-                    if ($driverCount < 2 && $state['dailyRemaining'] < 0.0001) {
+                    /* The day or the program is used up: the daily rest comes before the block, with the same 9h / 11h choice.
+                       A program that ended in the middle of a stop puts the same rest, once, right after it. */
+                    if ($driverCount < 2 && ($state['dailyRemaining'] < 0.0001 || $programLeft < 0.0001)) {
                         $restMin = $this->dailyRestMinutes($state);
                         // If weekly deadline falls within this rest window, go directly to weekly rest
                         if ($clock->copy()->addMinutes($restMin)->greaterThanOrEqualTo($weeklyDeadline)) {
@@ -534,8 +566,7 @@ class Simulator
                             continue;
                         }
                         $clock = $this->insertBreak('fwd', $clock, $restMin, 'daily_rest', $itinerary, $state);
-                        $state['blockRemaining'] = self::DRIVING_BLOCK_MIN;
-                        $state['dailyRemaining'] = self::DAILY_DRIVING_NORMAL;
+                        $this->resetTachographLimits($state, $driverCount);
                         $state['breakCount']++;
                         $state['dailyRestCount']++;
                         $state['totalRestMin'] += $restMin;
@@ -852,7 +883,8 @@ class Simulator
                 $maxChunk = $toDrive;
                 $programLeft = INF;
                 if ($driverCount < 2) {
-                    $maxChunk = min($maxChunk, $state['blockRemaining'], $state['dailyRemaining']);
+                    $programLeft = $this->soloProgramLeftBackwards($state, $clock);
+                    $maxChunk = min($maxChunk, $state['blockRemaining'], $state['dailyRemaining'], $programLeft);
                 } else {
                     $programLeft = $this->crewProgramLeftBackwards($state, $clock);
                     $maxChunk = min($maxChunk, $state['blockRemaining'], $state['crewRemaining'], $programLeft);
@@ -867,7 +899,6 @@ class Simulator
                         $restMin = self::DAILY_REST_REDUCED;
                         $clock = $this->insertBreak('bwd', $clock, $restMin, 'crew_rest', $itinerary, $state);
                         $this->resetTachographLimits($state, $driverCount);
-                        $state['crewDutyEnd'] = null;
                         $state['breakCount']++;
                         $state['totalRestMin'] += $restMin;
 
@@ -884,12 +915,11 @@ class Simulator
                         continue;
                     }
 
-                    // The day is used up: the daily rest, the mirror of the branch in {@see runForward()}.
-                    if ($driverCount < 2 && $state['dailyRemaining'] < 0.0001) {
+                    // The day or the program is used up: the daily rest, the mirror of the branch in {@see runForward()}.
+                    if ($driverCount < 2 && ($state['dailyRemaining'] < 0.0001 || $programLeft < 0.0001)) {
                         $restMin = $this->dailyRestMinutes($state);
                         $clock = $this->insertBreak('bwd', $clock, $restMin, 'daily_rest', $itinerary, $state);
-                        $state['blockRemaining'] = self::DRIVING_BLOCK_MIN;
-                        $state['dailyRemaining'] = self::DAILY_DRIVING_NORMAL;
+                        $this->resetTachographLimits($state, $driverCount);
                         $state['breakCount']++;
                         $state['dailyRestCount']++;
                         $state['totalRestMin'] += $restMin;
@@ -1399,11 +1429,15 @@ class Simulator
         if ($driverCount < 2) {
             $state['blockRemaining'] = self::DRIVING_BLOCK_MIN;
             $state['dailyRemaining'] = self::DAILY_DRIVING_NORMAL;
+            // The 13/15h program starts at the first move after the rest, see {@see soloProgramLeft()}.
+            $state['soloProgramUntil'] = null;
+            $state['soloDutyEnd'] = null;
         } else {
             $state['blockRemaining'] = self::DRIVING_BLOCK_MIN;
             $state['crewRemaining'] = self::CREW_MAX_DRIVING_MIN;
             // The 21h program starts at the first move after the rest, see {@see crewProgramLeft()}.
             $state['crewProgramUntil'] = null;
+            $state['crewDutyEnd'] = null;
         }
     }
 
@@ -1420,6 +1454,35 @@ class Simulator
         $state['crewDutyEnd'] ??= $clock->getTimestamp();
 
         return max(0.0, self::CREW_PROGRAM_MIN - ($state['crewDutyEnd'] - $clock->getTimestamp()) / 60);
+    }
+
+    /**
+     * The solo program walked backwards: the working day ends at arrival (or at the start of the rest after it) and
+     * lasts at most as long as the program of {@see soloProgramFor()}, whatever the driver does in it. The mirror
+     * of {@see soloProgramLeft()}.
+     *
+     * @param  array<string, mixed>  $state
+     */
+    private function soloProgramLeftBackwards(array &$state, CarbonInterface $clock): float
+    {
+        $state['soloDutyEnd'] ??= $clock->getTimestamp();
+
+        return max(0.0, self::soloProgramFor($state['reducedRestCount']) - ($state['soloDutyEnd'] - $clock->getTimestamp()) / 60);
+    }
+
+    /**
+     * What is left of the solo driver's daily program, in minutes. Like the crew's ({@see crewProgramLeft()}), it is an
+     * absolute moment: it starts at the first calculation after a rest (or at the very beginning, when it is unknown
+     * how much was used), at 15h while the driver has reductions left and at 13h after the third, and it runs whatever
+     * the driver does. Ramps, bans and breaks pass out of it without adding anything.
+     *
+     * @param  array<string, mixed>  $state
+     */
+    private function soloProgramLeft(array &$state, CarbonInterface $clock): float
+    {
+        $state['soloProgramUntil'] ??= $clock->getTimestamp() + self::soloProgramFor($state['reducedRestCount']) * 60;
+
+        return max(0.0, ($state['soloProgramUntil'] - $clock->getTimestamp()) / 60);
     }
 
     /**
@@ -1456,9 +1519,11 @@ class Simulator
         int $driverCount,
     ): CarbonInterface {
         $crew = $driverCount >= 2;
-        $programDone = $crew && ($state['crewProgramUntil'] ?? null) !== null && $this->crewProgramLeft($state, $clock) < 0.0001;
+        $programDone = $crew
+            ? ($state['crewProgramUntil'] ?? null) !== null && $this->crewProgramLeft($state, $clock) < 0.0001
+            : ($state['soloProgramUntil'] ?? null) !== null && $this->soloProgramLeft($state, $clock) < 0.0001;
 
-        if ($crew ? ($state['crewRemaining'] >= 0.0001 && ! $programDone) : $state['dailyRemaining'] >= 0.0001) {
+        if (! $programDone && ($crew ? $state['crewRemaining'] >= 0.0001 : $state['dailyRemaining'] >= 0.0001)) {
             return $clock;
         }
 
@@ -1548,6 +1613,8 @@ class Simulator
             'reducedRestCount' => 0,
             'driver_count' => $driverCount,
             'lastCoords' => null,
+            // The 13/15h program starts at the first move, see {@see soloProgramLeft()}.
+            'soloProgramUntil' => null,
         ];
     }
 

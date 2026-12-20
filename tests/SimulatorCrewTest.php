@@ -92,6 +92,32 @@ class SimulatorCrewTest extends TestCase
     }
 
     /**
+     * A 10 h ban absorbed into a rest in the ETD starts the crew's 21 h program over: what is driven before it no
+     * longer counts against the program after it. The program used to run through the rest, and the ETD put a second
+     * rest, extra, right in front of the one in the ban (the departure came out 9 h earlier).
+     */
+    #[Test]
+    public function the_etd_restarts_the_crew_program_after_a_ban_absorbed_into_a_rest(): void
+    {
+        $arrival = Carbon::parse('2026-03-02 22:00', 'Europe/Berlin');
+        $banEnd = $arrival->copy()->subMinutes(300);
+        $bans = ['DE' => [['start' => $banEnd->copy()->subHours(10), 'end' => $banEnd]]];
+        $route = [
+            new RoutePoint(1, 0.0, 'DE', 50.0, 10.0),
+            new RoutePoint(2, 600.0, 'DE', 50.1, 10.1),
+            new RoutePoint(3, 300.0, 'DE', 50.2, 10.2),
+        ];
+
+        $result = $this->sim->simulateEtd($route, $arrival, $bans, 2);
+
+        $types = array_map(fn (array $event): string => $event['type'], $result['itinerary']);
+
+        $this->assertNotContains('crew_rest', $types);
+        $this->assertSame(1, count(array_filter($types, fn (string $type): bool => $type === 'smart_daily_rest')));
+        $this->assertSame('2026-03-01 20:45', $result['etd']->format('Y-m-d H:i'));
+    }
+
+    /**
      * With the cap of 1080 = 4 x 270 the crew's day ends together with a block: the ETD used to put a 5 minute driver
      * swap in front of the rest, which the ETA does not, and the departure came out 5 minutes too early.
      */

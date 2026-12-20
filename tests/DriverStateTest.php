@@ -59,6 +59,18 @@ final class DriverStateTest extends TestCase
         $this->assertSame(123.456, $state->afterStay(10)->blockRemainingMin);
     }
 
+    public function test_a_solo_driver_keeps_the_program_at_the_deadline_and_at_a_break(): void
+    {
+        $state = DriverState::resuming(1, 123.456, 77.777, soloProgramUntil: 1_800_000_000);
+        $deadline = Carbon::parse('2026-07-20 06:00:00', 'Europe/Berlin');
+
+        $this->assertSame(1_800_000_000, $state->withWeeklyDeadline($deadline)->soloProgramUntil);
+        $this->assertSame(1_800_000_000, $state->afterStay(60)->soloProgramUntil);
+        $this->assertSame(1_800_000_000, DriverState::fromArray($state->toArray())->soloProgramUntil);
+        $this->assertNull($state->afterStay(660)->soloProgramUntil);
+        $this->assertNull(DriverState::resuming(2, 100.0, null, 500.0, soloProgramUntil: 1_800_000_000)->soloProgramUntil);
+    }
+
     public function test_a_crew_keeps_its_exact_minutes_when_the_deadline_moves(): void
     {
         $state = DriverState::resuming(2, 123.456, null, 987.654, crewProgramUntil: 1_800_000_000);

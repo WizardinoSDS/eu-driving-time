@@ -49,7 +49,7 @@ class CrewStateCountersTest extends TestCase
         // Only the driving-window keys may differ: a solo driver has a daily allowance, a crew
         // has a 30h window. Everything else being identical is the invariant.
         $this->assertSame(['crewRemaining', 'crewProgramUntil'], array_values(array_diff(array_keys($crew), array_keys($solo))));
-        $this->assertSame(['dailyRemaining'], array_values(array_diff(array_keys($solo), array_keys($crew))));
+        $this->assertSame(['dailyRemaining', 'soloProgramUntil'], array_values(array_diff(array_keys($solo), array_keys($crew))));
     }
 
     #[Test]
@@ -64,7 +64,7 @@ class CrewStateCountersTest extends TestCase
         $this->assertCarriesEveryCounter($crew, 'crew');
 
         $this->assertSame(['crewRemaining', 'crewProgramUntil'], array_values(array_diff(array_keys($crew), array_keys($solo))));
-        $this->assertSame(['dailyRemaining'], array_values(array_diff(array_keys($solo), array_keys($crew))));
+        $this->assertSame(['dailyRemaining', 'soloProgramUntil'], array_values(array_diff(array_keys($solo), array_keys($crew))));
         $this->assertSame(0, $crew['dailyRestCount']);
     }
 

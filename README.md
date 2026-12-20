@@ -89,6 +89,7 @@ simulateEta(
     array $stopovers = [],
     ?int $crewDriveMinutes = null,         // crew: combined driving left today
     ?int $crewProgramMinutes = null,       // crew: what is left of the 21 h program
+    ?int $soloProgramMinutes = null,       // solo: what is left of the 13/15 h program (0-900); ignored by a crew
 ): array                                   // ['eta' => ..., 'itinerary' => [...], 'stats' => [...]]
 ```
 
@@ -202,7 +203,11 @@ simulations); `simulateEta` also adds `crew_change_count` and `weekly_rest_count
 leg and returns a `LegResult` (`departure`, `arrival`, `itinerary`, `stats`, `exitState`). Pass its
 `exitState` (a `DriverState`) into the next leg to carry the driver's hours across a multi-leg plan.
 `DriverState::fresh()` starts a rested driver; `DriverState::resuming()` starts a partly used one; states
-convert to and from arrays with `toArray()` and `fromArray()`.
+convert to and from arrays with `toArray()` and `fromArray()`. A solo state carries the moment its 13/15 h
+program ends (`soloProgramUntil`, `solo_program_until` in the array; `null` = the whole program from the first
+move, and a state saved before the key existed loads that way), a crew state the moment its 21 h program ends.
+`afterStay($minutes)` gives the state after the driver stood still that long, by the same rule as a stop
+(see `$stopovers`); a stay that is only a break leaves the program as it was.
 
 ## Rules applied
 
@@ -215,6 +220,7 @@ convert to and from arrays with `toArray()` and `fromArray()`.
 | Weekly rest | 45 h (2700 min) by default; pass `weeklyRestMinutes: 1440` for a reduced 24 h rest |
 | Weekly rest due | at the latest 144 h (6 x 24 h) after the end of the previous one |
 | Ban converted to a daily rest | ban of 8 h or more |
+| Solo, daily program | The daily rest starts at the latest 24 h after the end of the previous one, so a solo day is at most 15 h (900 min) from the end of the rest while reduced rests are left (a 9 h rest follows) and 13 h after the third (an 11 h rest follows). Everything counts, not only driving: ramps, bans and breaks run the clock. The program starts at the first move after a rest, or from `soloProgramMinutes` / `DriverState::$soloProgramUntil` when the driver is already part-way through it; a daily or weekly rest, a stay that is one, or a ban absorbed into a rest clears it. The backward walk (ETD) applies it too |
 | Crew, driver swap | 5 min after each 4.5 h block |
 | Crew, driving | 18 h (1080 min) combined in the 30 h window, then a 9 h rest (rest before the driver swap, in both directions) |
 | Crew, program | 21 h (1260 min) counted from the end of a rest; everything counts, not only driving |

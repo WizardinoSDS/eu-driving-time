@@ -124,6 +124,10 @@ class DriverStateAfterStayTest extends TestCase
     /**
      * The stop inside the simulator and {@see DriverState::afterStay()} follow one rule: the same number of reductions
      * and the same refilled day or not. The refilled day shows in what is left of it after 180 minutes driven past the stop.
+     *
+     * The solo program of 13 / 15 h ({@see Simulator::soloProgramFor()}) is taken out of the calculation: after three
+     * reductions it cuts the driving past the stop and puts a rest that would wrongly read as the effect of the stop,
+     * and only the stop is measured here.
      */
     #[Test]
     #[DataProvider('staysByDriver')]
@@ -133,6 +137,10 @@ class DriverStateAfterStayTest extends TestCase
         $engine = new ReflectionClass(Simulator::class);
         $state = $engine->getMethod('initDriverState')->invoke($sim, $driverCount);
         $state['reducedRestCount'] = $reducedRests;
+
+        if ($driverCount === 1) {
+            $state['soloProgramUntil'] = Carbon::parse('2100-01-01 00:00:00')->getTimestamp();
+        }
 
         $result = $engine->getMethod('runForward')->invoke(
             $sim, $this->route(), Carbon::parse('2026-07-13 06:00:00'), [], $state, Carbon::parse('2026-07-20 06:00:00'),
