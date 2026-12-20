@@ -278,7 +278,7 @@ class Simulator
     /**
      * Upper-case the country keys of a bans array, so `'de'` and `'DE'` hit the same bans
      * (route points carry upper-case codes). Bans filed under spellings of the same country are merged,
-     * and each country's bans are ordered by start (stable), whatever order the caller gave them in.
+     * in the order given: the ordering by start is done by {@see precomputeBans()}.
      *
      * @param  array<string, array<int, array<string, mixed>>>  $bansByCountry
      * @return array<string, array<int, array<string, mixed>>>
@@ -292,33 +292,50 @@ class Simulator
             $normalized[$key] = array_merge($normalized[$key] ?? [], array_values($bans));
         }
 
-        foreach ($normalized as &$bans) {
-            usort($bans, fn (array $a, array $b): int => $a['start']->timestamp <=> $b['start']->timestamp);
-        }
-        unset($bans);
-
         return $normalized;
     }
 
     /**
      * Pre-index driving bans by country with integer timestamps for O(1) lookups.
      *
+     * Each edge is read once ({@see CarbonInterface::$timestamp} is costly), and a country's list is sorted by
+     * `start_ts` only when it is not already in start order. The sort is stable: bans with the same start keep the
+     * order they came in. The lookups in {@see resolveOneBan()} and {@see capAtNextBan()} rely on this order.
+     *
      * @param  array<string, array<int, array{start: CarbonInterface, end: CarbonInterface}>>  $bansByCountry
-     * @return array<string, array<int, array<string, mixed>>>
+     * @return array<string, list<array<string, mixed>>>
      */
     private function precomputeBans(array $bansByCountry): array
     {
         $bansTs = [];
-        foreach ($this->normalizeBanCountryKeys($bansByCountry) as $cc => $bans) {
+        foreach ($this->normalizeBanCountryKeys($bansByCountry) as $country => $bans) {
+            $rows = [];
+            $inOrder = true;
+            $previousStartTs = null;
+
             foreach ($bans as $ban) {
-                $bansTs[$cc][] = [
-                    'start_ts' => $ban['start']->timestamp,
+                $startTs = $ban['start']->timestamp;
+                if ($previousStartTs !== null && $startTs < $previousStartTs) {
+                    $inOrder = false;
+                }
+                $previousStartTs = $startTs;
+
+                $rows[] = [
+                    'start_ts' => $startTs,
                     'end_ts' => $ban['end']->timestamp,
                     'scope_type' => $ban['scope_type'] ?? null,
                     'bounding_box' => $ban['bounding_box'] ?? null,
                     'start' => $ban['start'],  // keep Carbon refs for the rare case we need them
                     'end' => $ban['end'],
                 ];
+            }
+
+            if (! $inOrder) {
+                usort($rows, fn (array $a, array $b): int => $a['start_ts'] <=> $b['start_ts']);
+            }
+
+            if ($rows !== []) {
+                $bansTs[$country] = $rows;
             }
         }
 
@@ -837,7 +854,7 @@ class Simulator
         int $initialDailyMinutes = 540,
     ): array {
         $reversed = array_reverse($this->sortedBySequence($points));
-        $bansByCountry = $this->normalizeBanCountryKeys($bansByCountry);
+        $bansByCountry = $this->precomputeBans($bansByCountry);
 
         if ($reversed === []) {
             return [
@@ -1074,13 +1091,15 @@ class Simulator
         $clockTs = $clock->timestamp;
 
         foreach ($bans as $ban) {
+            $startTs = $ban['start_ts'];
+            if ($direction === 'fwd' && $startTs > $clockTs) {
+                break;
+            }
             if ($this->banExcludesPoint($ban, $lat, $lng)) {
                 continue;
             }
             // Fast integer comparison — avoids Carbon::greaterThan/lessThan overhead.
-            // Falls back to Carbon->timestamp when called from ETD path (no pre-computed ts).
-            $startTs = $ban['start_ts'] ?? $ban['start']->timestamp;
-            $endTs = $ban['end_ts'] ?? $ban['end']->timestamp;
+            $endTs = $ban['end_ts'];
             $insideBan = $direction === 'fwd'
                 ? ($clockTs >= $startTs && $clockTs < $endTs)
                 : ($clockTs > $startTs && $clockTs <= $endTs);
@@ -1273,12 +1292,15 @@ class Simulator
         $nearest = $maxChunk;
 
         foreach ($bans as $ban) {
+            $startTs = $ban['start_ts'];
+            if ($direction === 'fwd' && $startTs >= $borderTs) {
+                break;
+            }
             if ($this->banExcludesPoint($ban, $lat, $lng)) {
                 continue;
             }
 
-            $startTs = $ban['start_ts'] ?? $ban['start']->timestamp;
-            $endTs = $ban['end_ts'] ?? $ban['end']->timestamp;
+            $endTs = $ban['end_ts'];
 
             if ($direction === 'fwd') {
                 if ($borderTs > $startTs && $clockTs < $startTs) {
