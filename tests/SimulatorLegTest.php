@@ -454,4 +454,135 @@ class SimulatorLegTest extends TestCase
         $this->assertNull($crew->crewProgramUntil);
         $this->assertSame(0, $crew->reducedRestCount, 'a crew does not count reductions');
     }
+
+    /**
+     * One segment of `$minutes` minutes between two points in one country.
+     *
+     * @return list<RoutePoint>
+     */
+    private function weekSegment(int $minutes): array
+    {
+        return [
+            new RoutePoint(1, 0.0, 'DE', 50.01, 9.01),
+            new RoutePoint(2, (float) $minutes, 'DE', 50.02, 9.02),
+        ];
+    }
+
+    /**
+     * The itinerary as type, start, end; adjoining `drive`s are merged (the cut between legs).
+     *
+     * @param  array<int, array<string, mixed>>  $itinerary
+     * @return list<array{0: string, 1: string, 2: string}>
+     */
+    private function timeline(array $itinerary): array
+    {
+        $rows = [];
+        foreach ($itinerary as $event) {
+            $row = [$event['type'], $event['start']->toIso8601String(), $event['end']->toIso8601String()];
+            $previous = $rows === [] ? null : $rows[array_key_last($rows)];
+
+            if ($previous !== null && $previous[0] === 'drive' && $row[0] === 'drive' && $previous[2] === $row[1]) {
+                $rows[array_key_last($rows)][2] = $row[2];
+
+                continue;
+            }
+
+            $rows[] = $row;
+        }
+
+        return $rows;
+    }
+
+    #[Test]
+    public function two_legs_give_the_same_first_moment_as_one_whole_route(): void
+    {
+        $departAt = Carbon::parse('2026-07-16 06:00', 'Europe/Bucharest');
+        $whole = $this->sim->simulateEta(
+            $this->weekSegment(720), 1, $departAt, [], 1, 270, 540, 2700, null, null, [], null, null, null, 3000, 0,
+        );
+
+        $first = $this->sim->simulateLeg(
+            $this->weekSegment(300), $departAt,
+            DriverState::resuming(1, 270.0, 540.0, weekDrivenMin: 3000.0, lastWeekDrivenMin: 0.0),
+        );
+
+        $this->assertNull($first->stats['weekly_limit_at']);
+        $this->assertNull($first->stats['weekly_limit_kind']);
+        $this->assertSame(3300.0, $first->exitState->weekDrivenMin);
+
+        $second = $this->sim->simulateLeg($this->weekSegment(420), $first->arrival, $first->exitState);
+
+        $this->assertSame('56h', $second->stats['weekly_limit_kind']);
+        $this->assertSame('2026-07-16 12:45', Carbon::parse($second->stats['weekly_limit_at'])->format('Y-m-d H:i'));
+        $this->assertSame($whole['stats']['weekly_limit_at'], $second->stats['weekly_limit_at']);
+        $this->assertSame($whole['stats']['weekly_limit_kind'], $second->stats['weekly_limit_kind']);
+        $this->assertEquals($whole['eta'], $second->arrival);
+        $this->assertSame(
+            $this->timeline($whole['itinerary']),
+            $this->timeline(array_merge($first->itinerary, $second->itinerary)),
+        );
+    }
+
+    #[Test]
+    public function a_leg_with_no_room_left_reports_its_own_start(): void
+    {
+        $leg = $this->sim->simulateLeg(
+            $this->weekSegment(300), Carbon::parse('2026-07-16 06:00', 'Europe/Bucharest'),
+            DriverState::resuming(1, 270.0, 540.0, weekDrivenMin: 3360.0, lastWeekDrivenMin: 0.0),
+        );
+
+        $this->assertSame('2026-07-16 06:00', Carbon::parse($leg->stats['weekly_limit_at'])->format('Y-m-d H:i'));
+        $this->assertSame('56h', $leg->stats['weekly_limit_kind']);
+    }
+
+    #[Test]
+    public function an_empty_leg_has_the_keys(): void
+    {
+        $at = Carbon::parse('2026-07-16 06:00', 'Europe/Bucharest');
+        $empty = LegResult::empty($at, DriverState::fresh());
+
+        $this->assertArrayHasKey('weekly_limit_at', $empty->stats);
+        $this->assertArrayHasKey('weekly_limit_kind', $empty->stats);
+        $this->assertNull($empty->stats['weekly_limit_at']);
+        $this->assertNull($empty->stats['weekly_limit_kind']);
+
+        $viaSimulator = $this->sim->simulateLeg([], $at, DriverState::fresh());
+        $this->assertNull($viaSimulator->stats['weekly_limit_at']);
+        $this->assertArrayHasKey('weekly_limit_kind', $viaSimulator->stats);
+    }
+
+    #[Test]
+    public function an_old_state_without_figures_starts_from_zero(): void
+    {
+        $old = DriverState::fromArray([
+            'driver_count' => 1,
+            'block_remaining_min' => 270.0,
+            'daily_remaining_min' => 540.0,
+            'weekly_rest_minutes' => 2700,
+        ]);
+
+        $leg = $this->sim->simulateLeg($this->weekSegment(720), Carbon::parse('2026-07-16 06:00', 'Europe/Bucharest'), $old);
+
+        $this->assertNull($leg->stats['weekly_limit_at']);
+        $this->assertNull($leg->stats['weekly_limit_kind']);
+    }
+
+    #[Test]
+    public function figures_not_given_stay_empty_through_the_exit_state(): void
+    {
+        $at = Carbon::parse('2026-07-16 06:00', 'Europe/Bucharest');
+        $fresh = $this->sim->simulateLeg($this->weekSegment(720), $at, DriverState::fresh());
+        $given = $this->sim->simulateLeg(
+            $this->weekSegment(720), $at,
+            DriverState::fresh(weekDrivenMin: 100.0, lastWeekDrivenMin: 0.0),
+        );
+
+        $this->assertNull($fresh->exitState->weekDrivenMin);
+        $this->assertNull($fresh->exitState->lastWeekDrivenMin);
+        $this->assertNull($fresh->exitState->weekStartTs);
+        $this->assertStringEndsWith('|-|-|-', $fresh->exitState->fingerprint());
+        $this->assertSame(820.0, $given->exitState->weekDrivenMin);
+        $this->assertSame(0.0, $given->exitState->lastWeekDrivenMin);
+        $this->assertSame(1783900800, $given->exitState->weekStartTs);
+    }
 }

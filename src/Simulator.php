@@ -75,6 +75,22 @@ class Simulator
 
     public const WEEKLY_WORK_LIMIT_MIN = 8640;  // 6 x 24h = 144h max between weekly rests (EU 561/2006)
 
+    // ─── Fixed week (561/2006 art. 6): reported only, moves nothing ─────
+
+    /**
+     * 56h of driving in a fixed week (Monday 00:00 UTC to Sunday 24:00 UTC). The simulator does not stop driving at it:
+     * {@see weeklyLimitIn()} only says when it would be exceeded, once the itinerary is done.
+     */
+    public const WEEKLY_DRIVING_MAX_MIN = 3360;
+
+    /**
+     * 90h of driving in two consecutive fixed weeks; in {@see weekDrivingHeadroom()} it applies to the pair of
+     * last week and the current one.
+     */
+    public const FORTNIGHT_DRIVING_MAX_MIN = 5400;
+
+    public const WEEK_SECONDS = 604800;
+
     /**
      * Below this (3 seconds) a drive does not appear in the itinerary, see {@see absorbTinyDrives()}.
      */
@@ -119,6 +135,8 @@ class Simulator
      * @param  int|null  $crewDriveMinutes  Crew: combined driving left today for both drivers; null = derived from `$initialDailyMinutes`
      * @param  int|null  $crewProgramMinutes  Crew: what is left of the 21h program; null = the full program from the first move
      * @param  int|null  $soloProgramMinutes  Solo: what is left of the 13/15h program, cut to 0–{@see SOLO_PROGRAM_MAX_MIN}; null = the full program from the first move
+     * @param  int|null  $weekDrivenMinutes  The driver's driving in the fixed week of `$now` (for a crew, the one with the smaller headroom); null = 0. Informational only: it goes into `weekly_limit_at`, never into the ETA
+     * @param  int|null  $lastWeekDrivenMinutes  The same driver's driving in the fixed week before it; null = 0
      * @return array{eta: CarbonInterface, itinerary: array, stats: array}
      */
     public function simulateEta(
@@ -136,6 +154,8 @@ class Simulator
         ?int $crewDriveMinutes = null,
         ?int $crewProgramMinutes = null,
         ?int $soloProgramMinutes = null,
+        ?int $weekDrivenMinutes = null,
+        ?int $lastWeekDrivenMinutes = null,
     ): array {
         $remaining = array_values(array_filter(
             $this->sortedBySequence($points),
@@ -146,7 +166,7 @@ class Simulator
             return [
                 'eta' => $now->copy(),
                 'itinerary' => [],
-                'stats' => $this->emptyStats($driverCount),
+                'stats' => $this->emptyStats($driverCount) + self::weeklyLimitStats(null),
             ];
         }
 
@@ -183,10 +203,18 @@ class Simulator
             $remaining, $clock, $bansTs, $state, $weeklyDeadline, $weeklyRestMinutes, $driverCount, $itinerary, false, $stopovers
         );
 
+        $weekly = self::weeklyLimitIn(
+            $result['itinerary'],
+            $driverCount,
+            (float) ($weekDrivenMinutes ?? 0),
+            (float) ($lastWeekDrivenMinutes ?? 0),
+            self::fixedWeekStart($now->getTimestamp()),
+        );
+
         return [
             'eta' => $result['clock'],
             'itinerary' => $result['itinerary'],
-            'stats' => $this->forwardStats($result['state'], $driverCount),
+            'stats' => $this->forwardStats($result['state'], $driverCount) + self::weeklyLimitStats($weekly),
         ];
     }
 
@@ -250,11 +278,33 @@ class Simulator
             $last['type'] ?? '', ['daily_rest', 'smart_daily_rest', 'weekly_rest', 'crew_rest'], true
         );
 
+        $figuresGiven = $entryState->weekDrivenMin !== null || $entryState->lastWeekDrivenMin !== null;
+        $weekly = self::weeklyLimitIn(
+            $itin,
+            $driverCount,
+            (float) ($entryState->weekDrivenMin ?? 0.0),
+            (float) ($entryState->lastWeekDrivenMin ?? 0.0),
+            $entryState->weekStartTs ?? self::fixedWeekStart($departAt->getTimestamp()),
+        );
+
+        unset($result['state']['weekDriven'], $result['state']['lastWeekDriven'], $result['state']['weekStartTs']);
+        if ($figuresGiven) {
+            $rolled = self::rolledWeek(
+                $weekly['week_driven_min'],
+                $weekly['last_week_driven_min'],
+                $weekly['week_start_ts'],
+                self::fixedWeekStart($result['clock']->getTimestamp()),
+            );
+            $result['state']['weekDriven'] = $rolled['week_driven_min'];
+            $result['state']['lastWeekDriven'] = $rolled['last_week_driven_min'];
+            $result['state']['weekStartTs'] = $rolled['week_start_ts'];
+        }
+
         return LegResult::make(
             departure: $departAt->copy(),
             arrival: $result['clock'],
             itinerary: $result['itinerary'],
-            stats: $this->forwardStats($result['state'], $driverCount),
+            stats: $this->forwardStats($result['state'], $driverCount) + self::weeklyLimitStats($weekly),
             exitState: DriverState::fromEngineState(
                 $result['state'], $driverCount, $result['weeklyDeadline'], $weeklyRestMinutes, $endedOnRest
             ),
@@ -860,7 +910,7 @@ class Simulator
             return [
                 'etd' => $arrival->copy(),
                 'itinerary' => [],
-                'stats' => $this->emptyStats($driverCount),
+                'stats' => $this->emptyStats($driverCount) + self::weeklyLimitStats(null),
             ];
         }
 
@@ -992,6 +1042,14 @@ class Simulator
 
         $itinerary = $this->mergeConsecutiveDrives(array_reverse($itinerary), $driverCount);
 
+        $weekly = self::weeklyLimitIn(
+            $itinerary,
+            $driverCount,
+            0.0,
+            0.0,
+            self::fixedWeekStart(($itinerary[0]['start'] ?? $clock)->getTimestamp()),
+        );
+
         return [
             'etd' => $clock,
             'itinerary' => $itinerary,
@@ -1008,8 +1066,134 @@ class Simulator
                 'final_daily_remaining_min' => $driverCount < 2
                     ? round($state['dailyRemaining'], 1)
                     : round($state['crewRemaining'], 1),
-            ],
+            ] + self::weeklyLimitStats($weekly),
         ];
+    }
+
+    // ─── Fixed week: the 56h / 90h report ─────────────────────────
+
+    /**
+     * Monday 00:00 UTC of the fixed week that `$timestamp` falls in, as whole seconds: the Unix epoch began on a
+     * Thursday, so the first Monday is the epoch + 4 days.
+     */
+    public static function fixedWeekStart(int $timestamp): int
+    {
+        $sinceMonday = $timestamp - 345600;
+
+        return $timestamp - ((($sinceMonday % self::WEEK_SECONDS) + self::WEEK_SECONDS) % self::WEEK_SECONDS);
+    }
+
+    /**
+     * How much more a driver may drive in the current fixed week: 56h minus what he has driven, and also 90h on the
+     * pair (last week, current week) minus what he has driven in both. Never below 0.
+     */
+    public static function weekDrivingHeadroom(float $drivenMin, float $lastWeekMin): float
+    {
+        return max(0.0, min(
+            self::WEEKLY_DRIVING_MAX_MIN - $drivenMin,
+            self::FORTNIGHT_DRIVING_MAX_MIN - $lastWeekMin - $drivenMin,
+        ));
+    }
+
+    /**
+     * The week figures rolled forward to the week that starts at `$toWeekStartTs`: when exactly one week has passed
+     * the current one becomes "last", otherwise "last" is 0; the current one starts from 0. No rest empties them:
+     * only passing Monday 00:00 UTC does. An anchor that is newer or equal is not rolled.
+     *
+     * @return array{week_driven_min: float, last_week_driven_min: float, week_start_ts: int}
+     */
+    private static function rolledWeek(float $drivenMin, float $lastWeekMin, int $weekStartTs, int $toWeekStartTs): array
+    {
+        if ($toWeekStartTs > $weekStartTs) {
+            $lastWeekMin = $toWeekStartTs - $weekStartTs === self::WEEK_SECONDS ? $drivenMin : 0.0;
+            $drivenMin = 0.0;
+            $weekStartTs = $toWeekStartTs;
+        }
+
+        return ['week_driven_min' => $drivenMin, 'last_week_driven_min' => $lastWeekMin, 'week_start_ts' => $weekStartTs];
+    }
+
+    /**
+     * The first moment at which the itinerary's driving would exceed 56h / 90h. Pure: it reads only the `type`, `start`
+     * and `end` of the `drive` events, in order, after the simulation is done; it changes nothing and calls nothing in
+     * the engine, so it cannot move an ETA. A `drive` that crosses Monday 00:00 UTC is counted in two pieces; on
+     * entering a newer week the figures are rolled ({@see rolledWeek()}). A crew is one driver-equivalent: the ceiling
+     * is `$driverCount` times the headroom, and every minute of `drive` uses `1 / $driverCount` of the counter.
+     * The figures returned are unrounded and uncut (they may pass 3360), rolled to the end of the last `drive`.
+     *
+     * @param  array<int, array<string, mixed>>  $itinerary
+     * @return array{at: ?CarbonInterface, kind: ?string, week_driven_min: float, last_week_driven_min: float, week_start_ts: int}
+     */
+    public static function weeklyLimitIn(
+        array $itinerary,
+        int $driverCount,
+        float $weekDrivenMin,
+        float $lastWeekDrivenMin,
+        int $weekStartTs,
+    ): array {
+        $drivers = max(1, $driverCount);
+        $driven = max(0.0, $weekDrivenMin);
+        $last = max(0.0, $lastWeekDrivenMin);
+        $at = null;
+        $kind = null;
+
+        foreach ($itinerary as $event) {
+            if (($event['type'] ?? null) !== 'drive') {
+                continue;
+            }
+
+            $end = self::preciseTimestamp($event['end']);
+            $cursor = self::preciseTimestamp($event['start']);
+
+            while ($cursor < $end) {
+                $chunkWeekStart = self::fixedWeekStart((int) floor($cursor));
+                $chunkEnd = min($end, $chunkWeekStart + self::WEEK_SECONDS);
+
+                [
+                    'week_driven_min' => $driven,
+                    'last_week_driven_min' => $last,
+                    'week_start_ts' => $weekStartTs,
+                ] = self::rolledWeek($driven, $last, $weekStartTs, $chunkWeekStart);
+
+                $chunkMin = ($chunkEnd - $cursor) / 60;
+                $room = self::weekDrivingHeadroom($driven, $last) * $drivers;
+
+                if ($at === null && $chunkMin > $room + 0.0001) {
+                    $at = $event['start']->copy()->setTimestamp((int) round($cursor + $room * 60));
+                    $kind = self::FORTNIGHT_DRIVING_MAX_MIN - $last - $driven < self::WEEKLY_DRIVING_MAX_MIN - $driven ? '90h' : '56h';
+                }
+
+                $driven += $chunkMin / $drivers;
+                $cursor = $chunkEnd;
+            }
+        }
+
+        return [
+            'at' => $at,
+            'kind' => $kind,
+            'week_driven_min' => $driven,
+            'last_week_driven_min' => $last,
+            'week_start_ts' => $weekStartTs,
+        ];
+    }
+
+    /**
+     * The two additive keys of `stats`; without a result (empty route) both are `null`.
+     *
+     * @param  array{at: ?CarbonInterface, kind: ?string}|null  $weekly
+     * @return array{weekly_limit_at: ?string, weekly_limit_kind: ?string}
+     */
+    private static function weeklyLimitStats(?array $weekly): array
+    {
+        return [
+            'weekly_limit_at' => ($weekly['at'] ?? null)?->toIso8601String(),
+            'weekly_limit_kind' => $weekly['kind'] ?? null,
+        ];
+    }
+
+    private static function preciseTimestamp(CarbonInterface $moment): float
+    {
+        return $moment->getTimestamp() + $moment->micro / 1_000_000;
     }
 
     // ─── Private: Ban Handling (unified forward/backward) ──────────
@@ -1620,6 +1804,9 @@ class Simulator
                 'lastCoords' => null,
                 // The 21h program starts at the first move, see {@see crewProgramLeft()}.
                 'crewProgramUntil' => null,
+                'weekDriven' => 0.0,
+                'lastWeekDriven' => 0.0,
+                'weekStartTs' => null,
             ];
         }
 
@@ -1637,6 +1824,9 @@ class Simulator
             'lastCoords' => null,
             // The 13/15h program starts at the first move, see {@see soloProgramLeft()}.
             'soloProgramUntil' => null,
+            'weekDriven' => 0.0,
+            'lastWeekDriven' => 0.0,
+            'weekStartTs' => null,
         ];
     }
 

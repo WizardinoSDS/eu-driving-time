@@ -90,6 +90,8 @@ simulateEta(
     ?int $crewDriveMinutes = null,         // crew: combined driving left today
     ?int $crewProgramMinutes = null,       // crew: what is left of the 21 h program
     ?int $soloProgramMinutes = null,       // solo: what is left of the 13/15 h program (0-900); ignored by a crew
+    ?int $weekDrivenMinutes = null,        // driving so far in the fixed week of $now; information only, see "Weekly driving limits"
+    ?int $lastWeekDrivenMinutes = null,    // driving in the fixed week before it; information only
 ): array                                   // ['eta' => ..., 'itinerary' => [...], 'stats' => [...]]
 ```
 
@@ -196,6 +198,28 @@ input timezone), `duration_min` and `coords` (`['lat' => ..., 'lng' => ...]`, or
 `total_rest_min`, `driver_count`, `final_block_remaining_min` and `final_daily_remaining_min` (both
 simulations); `simulateEta` also adds `crew_change_count` and `weekly_rest_count`. A rest of 24 h or more
 (for example a long driving ban) is counted only in `weekly_rest_count`, not in `daily_rest_count` too.
+All three results (`simulateEta`, `simulateEtd`, and a leg's `stats`) also carry `weekly_limit_at` and
+`weekly_limit_kind`, see below.
+
+### Weekly driving limits (information only)
+
+Regulation 561/2006 caps driving at 56 h in a fixed week (Monday 00:00 UTC to Sunday 24:00 UTC) and at 90 h in
+two consecutive fixed weeks. The simulator does **not** stop at these limits: the ETA, the ETD and the itinerary
+are the same with or without week figures. It only reports, after the itinerary is done, when the limit would be
+passed:
+
+- `stats['weekly_limit_at']`: ISO 8601 moment at which the driving in the itinerary would first exceed the limit,
+  or `null` when it never does;
+- `stats['weekly_limit_kind']`: `'56h'` or `'90h'`, whichever bites first, or `null`.
+
+Tell it what the driver has already driven: pass `$weekDrivenMinutes` (this fixed week) and
+`$lastWeekDrivenMinutes` (the one before) to `simulateEta`, or put them on the `DriverState`
+(`weekDrivenMin`, `lastWeekDrivenMin`; `week_driven_min`, `last_week_driven_min` and `week_start` in the array).
+Without figures the count starts from 0 at departure. For a crew pass the figures of the driver with the smaller
+headroom. `simulateEtd` counts from 0 on its own itinerary. A rest does not empty the counters; only passing
+Monday 00:00 UTC does. A leg's `exitState` carries the figures rolled to the week of its arrival, so chained legs
+report the same first moment as one whole route; a state given without figures stays without.
+`Simulator::weeklyLimitIn()`, `fixedWeekStart()` and `weekDrivingHeadroom()` are public, pure helpers.
 
 ### Chaining legs
 
@@ -206,6 +230,7 @@ leg and returns a `LegResult` (`departure`, `arrival`, `itinerary`, `stats`, `ex
 convert to and from arrays with `toArray()` and `fromArray()`. A solo state carries the moment its 13/15 h
 program ends (`soloProgramUntil`, `solo_program_until` in the array; `null` = the whole program from the first
 move, and a state saved before the key existed loads that way), a crew state the moment its 21 h program ends.
+The state also carries the driver's fixed-week driving (see "Weekly driving limits"); no rest empties it.
 `afterStay($minutes)` gives the state after the driver stood still that long, by the same rule as a stop
 (see `$stopovers`); a stay that is only a break leaves the program as it was.
 
@@ -224,6 +249,7 @@ move, and a state saved before the key existed loads that way), a crew state the
 | Crew, driver swap | 5 min after each 4.5 h block |
 | Crew, driving | 18 h (1080 min) combined in the 30 h window, then a 9 h rest (rest before the driver swap, in both directions) |
 | Crew, program | 21 h (1260 min) counted from the end of a rest; everything counts, not only driving |
+| Weekly driving | 56 h per fixed week and 90 h per two consecutive fixed weeks (UTC): reported in `stats` as `weekly_limit_at` / `weekly_limit_kind`, never enforced |
 
 ## What it does not do
 

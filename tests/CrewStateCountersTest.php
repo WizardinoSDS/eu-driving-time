@@ -24,7 +24,7 @@ class CrewStateCountersTest extends TestCase
      */
     private function counters(): array
     {
-        return ['totalDrivenMin', 'breakCount', 'crewChangeCount', 'banWaitCount', 'dailyRestCount', 'totalRestMin', 'reducedRestCount'];
+        return ['totalDrivenMin', 'breakCount', 'crewChangeCount', 'banWaitCount', 'dailyRestCount', 'totalRestMin', 'reducedRestCount', 'weekDriven', 'lastWeekDriven', 'weekStartTs'];
     }
 
     /**

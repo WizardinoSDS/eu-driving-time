@@ -56,6 +56,8 @@ final class LegResult
                 'daily_rest_count' => 0,
                 'total_rest_min' => 0,
                 'driver_count' => $entryState->driverCount,
+                'weekly_limit_at' => null,
+                'weekly_limit_kind' => null,
             ],
             exitState: $entryState,
         );

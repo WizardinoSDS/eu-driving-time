@@ -3,8 +3,10 @@
 namespace EuDrivingTime\Tests;
 
 use Carbon\Carbon;
+use Closure;
 use EuDrivingTime\DriverState;
 use EuDrivingTime\Simulator;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 final class DriverStateTest extends TestCase
@@ -165,5 +167,134 @@ final class DriverStateTest extends TestCase
 
         $this->assertSame(123.5, $array['block_remaining_min']);
         $this->assertSame(77.8, $array['daily_remaining_min']);
+    }
+
+    public function test_an_old_state_without_the_week_keys_loads(): void
+    {
+        $state = DriverState::fromArray(['driver_count' => 1, 'block_remaining_min' => 100.0]);
+
+        $this->assertNull($state->weekDrivenMin);
+        $this->assertNull($state->lastWeekDrivenMin);
+        $this->assertNull($state->weekStartTs);
+    }
+
+    public function test_the_week_goes_through_to_array_and_from_array_unrounded_on_the_way(): void
+    {
+        $state = DriverState::resuming(1, 200.0, 300.0, weekDrivenMin: 3000.0, lastWeekDrivenMin: 1800.0);
+
+        $back = DriverState::fromArray($state->toArray());
+        $this->assertSame(3000.0, $back->weekDrivenMin);
+        $this->assertSame(1800.0, $back->lastWeekDrivenMin);
+        $this->assertNull($back->weekStartTs);
+
+        $engine = $state->toEngineState();
+        $this->assertSame(3000.0, $engine['weekDriven']);
+        $this->assertSame(1800.0, $engine['lastWeekDriven']);
+        $this->assertNull($engine['weekStartTs']);
+
+        $this->assertSame(3000.0, $state->withWeeklyDeadline(Carbon::parse('2026-07-20 06:00:00'))->weekDrivenMin);
+    }
+
+    public function test_the_anchored_week_goes_through_to_array_from_array_and_the_engine_state(): void
+    {
+        $engine = DriverState::resuming(1, 200.0, 300.0, weekDrivenMin: 3000.0, lastWeekDrivenMin: 1800.0)->toEngineState();
+        $engine['weekStartTs'] = 1784505600;
+
+        $state = DriverState::fromEngineState($engine, 1, Carbon::parse('2026-07-20 06:00:00'), 2700);
+        $this->assertSame(1784505600, $state->weekStartTs);
+        $this->assertSame(3000.0, $state->weekDrivenMin);
+
+        $array = $state->toArray();
+        $this->assertSame('2026-07-20T00:00:00+00:00', Carbon::createFromTimestampUTC($state->weekStartTs)->toIso8601String());
+        $this->assertSame(1784505600, DriverState::fromArray($array)->weekStartTs);
+        $this->assertSame(1784505600, DriverState::fromArray($array)->toEngineState()['weekStartTs']);
+
+        $crew = DriverState::fromEngineState(
+            ['blockRemaining' => 100.0, 'weekDriven' => 10.0, 'lastWeekDriven' => 20.0, 'weekStartTs' => 1784505600],
+            2, Carbon::parse('2026-07-20 06:00:00'), 2700,
+        );
+        $this->assertSame([10.0, 20.0, 1784505600], [$crew->weekDrivenMin, $crew->lastWeekDrivenMin, $crew->weekStartTs]);
+    }
+
+    public function test_without_figures_the_engine_state_has_zeros_and_an_empty_anchor(): void
+    {
+        foreach ([1, 2] as $count) {
+            $engine = DriverState::resuming($count, 100.0)->toEngineState();
+
+            $this->assertSame(0.0, $engine['weekDriven']);
+            $this->assertSame(0.0, $engine['lastWeekDriven']);
+            $this->assertNull($engine['weekStartTs']);
+        }
+    }
+
+    public function test_fresh_takes_the_week_figures(): void
+    {
+        $solo = DriverState::fresh(1, weekDrivenMin: 100.0, lastWeekDrivenMin: 200.0);
+        $crew = DriverState::fresh(2, weekDrivenMin: 100.0, lastWeekDrivenMin: 200.0);
+
+        $this->assertSame([100.0, 200.0], [$solo->weekDrivenMin, $solo->lastWeekDrivenMin]);
+        $this->assertSame([100.0, 200.0], [$crew->weekDrivenMin, $crew->lastWeekDrivenMin]);
+
+        $resumed = DriverState::resuming(2, 100.0, null, 500.0, weekDrivenMin: 100.0, lastWeekDrivenMin: 200.0);
+        $this->assertSame([100.0, 200.0], [$resumed->weekDrivenMin, $resumed->lastWeekDrivenMin]);
+    }
+
+    /**
+     * @return array<string, array{0: int, 1: Closure(DriverState): DriverState}>
+     */
+    public static function derivationsThatKeepTheWeek(): array
+    {
+        $deadline = Carbon::parse('2026-07-27 06:00:00', 'Europe/Bucharest');
+
+        return [
+            'solo daily rest' => [1, fn (DriverState $s) => $s->afterDailyRest()],
+            'solo weekly rest' => [1, fn (DriverState $s) => $s->afterWeeklyRest()],
+            'solo stay 540' => [1, fn (DriverState $s) => $s->afterStay(540)],
+            'solo stay 660' => [1, fn (DriverState $s) => $s->afterStay(660)],
+            'solo stay 2700' => [1, fn (DriverState $s) => $s->afterStay(2700)],
+            'solo stay 45' => [1, fn (DriverState $s) => $s->afterStay(45)],
+            'solo deadline' => [1, fn (DriverState $s) => $s->withWeeklyDeadline($deadline)],
+            'solo deadline if missing' => [1, fn (DriverState $s) => $s->withWeeklyDeadlineIfMissing($deadline)],
+            'solo capped to normal' => [1, fn (DriverState $s) => $s->cappedToNormal()],
+            'crew daily rest' => [2, fn (DriverState $s) => $s->afterDailyRest()],
+            'crew weekly rest' => [2, fn (DriverState $s) => $s->afterWeeklyRest()],
+            'crew stay 540' => [2, fn (DriverState $s) => $s->afterStay(540)],
+            'crew stay 660' => [2, fn (DriverState $s) => $s->afterStay(660)],
+            'crew stay 2700' => [2, fn (DriverState $s) => $s->afterStay(2700)],
+            'crew stay 45' => [2, fn (DriverState $s) => $s->afterStay(45)],
+            'crew deadline' => [2, fn (DriverState $s) => $s->withWeeklyDeadline($deadline)],
+            'crew deadline if missing' => [2, fn (DriverState $s) => $s->withWeeklyDeadlineIfMissing($deadline)],
+            'crew capped to normal' => [2, fn (DriverState $s) => $s->cappedToNormal()],
+        ];
+    }
+
+    #[DataProvider('derivationsThatKeepTheWeek')]
+    public function test_no_derivation_empties_the_week(int $driverCount, Closure $derive): void
+    {
+        $base = DriverState::resuming(
+            $driverCount, 9999.0, $driverCount === 1 ? 9999.0 : null, $driverCount === 2 ? 9999.0 : null,
+            weekDrivenMin: 3000.0, lastWeekDrivenMin: 1800.0,
+        );
+        $engine = $base->toEngineState();
+        $engine['weekStartTs'] = 1784505600;
+        $state = DriverState::fromEngineState($engine, $driverCount, Carbon::parse('2026-07-20 06:00:00'), 2700);
+
+        $result = $derive($state);
+
+        $this->assertSame(3000.0, $result->weekDrivenMin);
+        $this->assertSame(1800.0, $result->lastWeekDrivenMin);
+        $this->assertSame(1784505600, $result->weekStartTs);
+    }
+
+    public function test_the_fingerprint_changes_with_the_week_figures(): void
+    {
+        $a = DriverState::resuming(1, 100.0, 200.0, weekDrivenMin: 3000.0, lastWeekDrivenMin: 1800.0);
+        $b = DriverState::resuming(1, 100.0, 200.0, weekDrivenMin: 3001.0, lastWeekDrivenMin: 1800.0);
+        $c = DriverState::resuming(1, 100.0, 200.0, weekDrivenMin: 3000.0, lastWeekDrivenMin: 1801.0);
+
+        $this->assertNotSame($a->fingerprint(), $b->fingerprint());
+        $this->assertNotSame($a->fingerprint(), $c->fingerprint());
+        $this->assertSame($a->fingerprint(), DriverState::resuming(1, 100.0, 200.0, weekDrivenMin: 3000.0, lastWeekDrivenMin: 1800.0)->fingerprint());
+        $this->assertNotSame($a->fingerprint(), DriverState::resuming(1, 100.0, 200.0)->fingerprint());
     }
 }

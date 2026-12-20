@@ -31,6 +31,9 @@ final class DriverState
      * @param  bool  $endedOnRest  Whether the previous leg ended on a rest (suppresses back-to-back rest conversion of an entry ban)
      * @param  int|null  $crewProgramUntil  Crew: timestamp at which the 21h program ends; null = from the first move
      * @param  int|null  $soloProgramUntil  Solo: timestamp at which the 13/15h program ends; null = from the first move
+     * @param  float|null  $weekDrivenMin  Minutes driven in the current fixed week (Monday 00:00 UTC to Sunday 24:00 UTC); null = unknown, counted from 0
+     * @param  float|null  $lastWeekDrivenMin  Minutes driven in the fixed week before it; null = unknown, 0
+     * @param  int|null  $weekStartTs  Monday 00:00 UTC of the week of `$weekDrivenMin`; null = anchored at departure (the engine sets it, not the callers)
      */
     private function __construct(
         public readonly int $driverCount,
@@ -45,6 +48,9 @@ final class DriverState
         public readonly bool $endedOnRest = false,
         public readonly ?int $crewProgramUntil = null,
         public readonly ?int $soloProgramUntil = null,
+        public readonly ?float $weekDrivenMin = null,
+        public readonly ?float $lastWeekDrivenMin = null,
+        public readonly ?int $weekStartTs = null,
     ) {}
 
     /**
@@ -52,6 +58,8 @@ final class DriverState
      *
      * @param  int|null  $remainingDriveMinutes  Cap on both block and daily driving (partial start)
      * @param  int  $reducedRestCount  Reduced daily rests already taken this week: the next ones are 11h once three are spent
+     * @param  float|null  $weekDrivenMin  Minutes driven in the current fixed week; null = unknown
+     * @param  float|null  $lastWeekDrivenMin  Minutes driven in the fixed week before it; null = unknown
      */
     public static function fresh(
         int $driverCount = 1,
@@ -59,6 +67,8 @@ final class DriverState
         int $weeklyRestMinutes = 2700,
         ?CarbonInterface $weeklyDeadline = null,
         int $reducedRestCount = 0,
+        ?float $weekDrivenMin = null,
+        ?float $lastWeekDrivenMin = null,
     ): self {
         $block = $remainingDriveMinutes !== null
             ? (float) max(1, min($remainingDriveMinutes, Simulator::DRIVING_BLOCK_MIN))
@@ -70,10 +80,10 @@ final class DriverState
         if ($driverCount >= 2) {
             $crew = (float) (int) ($daily * Simulator::CREW_MAX_DRIVING_MIN / Simulator::DAILY_DRIVING_NORMAL);
 
-            return new self(2, $block, null, $crew, $reducedRestCount, $weeklyDeadline, $weeklyRestMinutes, null, null);
+            return new self(2, $block, null, $crew, $reducedRestCount, $weeklyDeadline, $weeklyRestMinutes, null, null, false, null, null, $weekDrivenMin, $lastWeekDrivenMin);
         }
 
-        return new self(1, $block, $daily, null, $reducedRestCount, $weeklyDeadline, $weeklyRestMinutes, null, null);
+        return new self(1, $block, $daily, null, $reducedRestCount, $weeklyDeadline, $weeklyRestMinutes, null, null, false, null, null, $weekDrivenMin, $lastWeekDrivenMin);
     }
 
     /**
@@ -86,6 +96,8 @@ final class DriverState
      * @param  float|null  $crewRemainingMin  Minutes left in the 30h crew window (crew; defaults to full)
      * @param  int|null  $crewProgramUntil  Crew: timestamp at which the 21h program ends; null = from the first move
      * @param  int|null  $soloProgramUntil  Solo: timestamp at which the 13/15h program ends; null = from the first move
+     * @param  float|null  $weekDrivenMin  Minutes driven in the current fixed week; null = unknown
+     * @param  float|null  $lastWeekDrivenMin  Minutes driven in the fixed week before it; null = unknown
      */
     public static function resuming(
         int $driverCount,
@@ -98,6 +110,8 @@ final class DriverState
         bool $endedOnRest = false,
         ?int $crewProgramUntil = null,
         ?int $soloProgramUntil = null,
+        ?float $weekDrivenMin = null,
+        ?float $lastWeekDrivenMin = null,
     ): self {
         if ($driverCount >= 2) {
             return new self(
@@ -112,6 +126,8 @@ final class DriverState
                 lastLng: null,
                 endedOnRest: $endedOnRest,
                 crewProgramUntil: $crewProgramUntil,
+                weekDrivenMin: $weekDrivenMin,
+                lastWeekDrivenMin: $lastWeekDrivenMin,
             );
         }
 
@@ -127,6 +143,8 @@ final class DriverState
             lastLng: null,
             endedOnRest: $endedOnRest,
             soloProgramUntil: $soloProgramUntil,
+            weekDrivenMin: $weekDrivenMin,
+            lastWeekDrivenMin: $lastWeekDrivenMin,
         );
     }
 
@@ -159,6 +177,9 @@ final class DriverState
                 lastLng: $lng,
                 endedOnRest: $endedOnRest,
                 crewProgramUntil: isset($state['crewProgramUntil']) ? (int) $state['crewProgramUntil'] : null,
+                weekDrivenMin: isset($state['weekDriven']) ? (float) $state['weekDriven'] : null,
+                lastWeekDrivenMin: isset($state['lastWeekDriven']) ? (float) $state['lastWeekDriven'] : null,
+                weekStartTs: isset($state['weekStartTs']) ? (int) $state['weekStartTs'] : null,
             );
         }
 
@@ -174,6 +195,9 @@ final class DriverState
             lastLng: $lng,
             endedOnRest: $endedOnRest,
             soloProgramUntil: isset($state['soloProgramUntil']) ? (int) $state['soloProgramUntil'] : null,
+            weekDrivenMin: isset($state['weekDriven']) ? (float) $state['weekDriven'] : null,
+            lastWeekDrivenMin: isset($state['lastWeekDriven']) ? (float) $state['lastWeekDriven'] : null,
+            weekStartTs: isset($state['weekStartTs']) ? (int) $state['weekStartTs'] : null,
         );
     }
 
@@ -209,6 +233,9 @@ final class DriverState
                 'driver_count' => 2,
                 'lastCoords' => $coords,
                 'crewProgramUntil' => $this->crewProgramUntil,
+                'weekDriven' => $this->weekDrivenMin ?? 0.0,
+                'lastWeekDriven' => $this->lastWeekDrivenMin ?? 0.0,
+                'weekStartTs' => $this->weekStartTs,
             ];
         }
 
@@ -225,6 +252,9 @@ final class DriverState
             'driver_count' => 1,
             'lastCoords' => $coords,
             'soloProgramUntil' => $this->soloProgramUntil,
+            'weekDriven' => $this->weekDrivenMin ?? 0.0,
+            'lastWeekDriven' => $this->lastWeekDrivenMin ?? 0.0,
+            'weekStartTs' => $this->weekStartTs,
         ];
     }
 
@@ -252,7 +282,7 @@ final class DriverState
     /**
      * The rested state with the reduced-rest counter at `$reducedRestCount`: block, day (or the crew's window) full,
      * crew and solo programs cleared, ended on a rest. Everything else is carried as it is, not through {@see toArray()},
-     * which rounds the minutes and writes the deadline as text.
+     * which rounds the minutes and writes the deadline as text: the fixed-week driving counters too, since a rest does not end the fixed week.
      */
     private function restedWith(int $reducedRestCount): self
     {
@@ -271,6 +301,9 @@ final class DriverState
             endedOnRest: true,
             crewProgramUntil: null,
             soloProgramUntil: null,
+            weekDrivenMin: $this->weekDrivenMin,
+            lastWeekDrivenMin: $this->lastWeekDrivenMin,
+            weekStartTs: $this->weekStartTs,
         );
     }
 
@@ -320,6 +353,7 @@ final class DriverState
             $this->driverCount, (float) Simulator::DRIVING_BLOCK_MIN, $this->dailyRemainingMin, $this->crewRemainingMin,
             $this->reducedRestCount, $this->weeklyDeadline, $this->weeklyRestMinutes, $this->lastLat, $this->lastLng,
             $this->endedOnRest, $this->crewProgramUntil, $this->soloProgramUntil,
+            $this->weekDrivenMin, $this->lastWeekDrivenMin, $this->weekStartTs,
         );
     }
 
@@ -333,6 +367,7 @@ final class DriverState
             $this->driverCount, $this->blockRemainingMin, $this->dailyRemainingMin, $this->crewRemainingMin,
             $this->reducedRestCount, $deadline, $this->weeklyRestMinutes, $this->lastLat, $this->lastLng,
             $this->endedOnRest, $this->crewProgramUntil, $this->soloProgramUntil,
+            $this->weekDrivenMin, $this->lastWeekDrivenMin, $this->weekStartTs,
         );
     }
 
@@ -374,6 +409,9 @@ final class DriverState
             $this->endedOnRest ? 'r' : 'm',
             $this->crewProgramUntil ?? '-',
             $this->soloProgramUntil ?? '-',
+            $this->weekDrivenMin ?? '-',
+            $this->lastWeekDrivenMin ?? '-',
+            $this->weekStartTs ?? '-',
         ]);
     }
 
@@ -394,7 +432,7 @@ final class DriverState
         return new self(
             $this->driverCount, $block, $daily, $crew, $this->reducedRestCount, $this->weeklyDeadline,
             $this->weeklyRestMinutes, $this->lastLat, $this->lastLng, $this->endedOnRest, $this->crewProgramUntil,
-            $this->soloProgramUntil,
+            $this->soloProgramUntil, $this->weekDrivenMin, $this->lastWeekDrivenMin, $this->weekStartTs,
         );
     }
 
@@ -424,6 +462,9 @@ final class DriverState
             endedOnRest: (bool) ($data['ended_on_rest'] ?? false),
             crewProgramUntil: isset($data['crew_program_until']) ? Carbon::parse($data['crew_program_until'])->getTimestamp() : null,
             soloProgramUntil: isset($data['solo_program_until']) ? Carbon::parse($data['solo_program_until'])->getTimestamp() : null,
+            weekDrivenMin: isset($data['week_driven_min']) ? (float) $data['week_driven_min'] : null,
+            lastWeekDrivenMin: isset($data['last_week_driven_min']) ? (float) $data['last_week_driven_min'] : null,
+            weekStartTs: isset($data['week_start']) ? Carbon::parse($data['week_start'])->getTimestamp() : null,
         );
     }
 
@@ -445,6 +486,9 @@ final class DriverState
             'ended_on_rest' => $this->endedOnRest,
             'crew_program_until' => $this->crewProgramUntil !== null ? Carbon::createFromTimestamp($this->crewProgramUntil)->toIso8601String() : null,
             'solo_program_until' => $this->soloProgramUntil !== null ? Carbon::createFromTimestamp($this->soloProgramUntil)->toIso8601String() : null,
+            'week_driven_min' => $this->weekDrivenMin !== null ? round($this->weekDrivenMin, 1) : null,
+            'last_week_driven_min' => $this->lastWeekDrivenMin !== null ? round($this->lastWeekDrivenMin, 1) : null,
+            'week_start' => $this->weekStartTs !== null ? Carbon::createFromTimestampUTC($this->weekStartTs)->toIso8601String() : null,
         ];
     }
 }
