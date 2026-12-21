@@ -134,6 +134,13 @@ touch each other and add up to 8 hours or more become one rest, which starts whe
 is rounded up to the minute. Any wait of 45 minutes or more (touching waits added together) also resets the
 4 h 30 driving block, like a break.
 
+Going forward (`simulateEta`, `simulateLeg`), a ban wait that reaches the weekly deadline, of any length, and
+even when the driver has just rested, is the weekly rest instead: it starts where the wait starts, lasts at
+least `$weeklyRestMinutes` (a ban of 24 h or more is the weekly rest for as long as it lasts), uses up none of the
+reduced daily rests, and moves the weekly deadline to its end + 144 h. Touching waits count together, and a wait
+ending exactly on the deadline is included. The backward walk has no weekly deadline, so `simulateEtd` keeps such
+a ban a daily rest.
+
 ### `$stopovers`
 
 Stops along the way (loading, unloading, a ramp, a ferry): the clock runs but nothing is driven. Only
@@ -189,14 +196,15 @@ input timezone), `duration_min` and `coords` (`['lat' => ..., 'lng' => ...]`, or
 | `daily_rest` | Daily rest: 9 h (reduced) until three have been taken since the last weekly rest, then 11 h |
 | `smart_daily_rest` | A driving ban of 8 h or more absorbed into a daily rest |
 | `ban_wait` | Waiting for a shorter driving ban to end |
-| `weekly_rest` | Weekly rest, when the weekly deadline falls due, or when a driving ban of 24 h or more is absorbed into a rest |
+| `weekly_rest` | Weekly rest, when the weekly deadline falls due, when a driving ban of 24 h or more is absorbed into a rest, or when a ban wait reaches the weekly deadline |
 | `crew_change` | 5 min driver swap after a 4.5 h block (crew) |
 | `crew_rest` | Daily rest of a crew |
 | *your own* | The `type` string of each stopover you passed in |
 
-`$result['stats']` holds `total_driving_min`, `break_count`, `ban_wait_count`, `daily_rest_count`,
-`total_rest_min`, `driver_count`, `final_block_remaining_min` and `final_daily_remaining_min` (both
-simulations); `simulateEta` also adds `crew_change_count` and `weekly_rest_count`. A rest of 24 h or more
+`$result['stats']` holds `total_driving_min`, `break_count`, `crew_change_count`, `ban_wait_count`,
+`daily_rest_count`, `weekly_rest_count`, `total_rest_min`, `driver_count`, `final_block_remaining_min` and
+`final_daily_remaining_min`, with the same keys in `simulateEta`, `simulateEtd`, a leg's `stats` and when there is
+nothing to drive (then the two `final_*` figures are what the driver had at the start). A rest of 24 h or more
 (for example a long driving ban) is counted only in `weekly_rest_count`, not in `daily_rest_count` too.
 All three results (`simulateEta`, `simulateEtd`, and a leg's `stats`) also carry `weekly_limit_at` and
 `weekly_limit_kind`, see below.
@@ -215,8 +223,10 @@ passed:
 Tell it what the driver has already driven: pass `$weekDrivenMinutes` (this fixed week) and
 `$lastWeekDrivenMinutes` (the one before) to `simulateEta`, or put them on the `DriverState`
 (`weekDrivenMin`, `lastWeekDrivenMin`; `week_driven_min`, `last_week_driven_min` and `week_start` in the array).
-Without figures the count starts from 0 at departure. For a crew pass the figures of the driver with the smaller
-headroom. `simulateEtd` counts from 0 on its own itinerary. A rest does not empty the counters; only passing
+Without figures the count starts from 0 at departure. For a crew, `weeklyLimitIn()` takes it that the two drivers
+share the driving equally: each minute of crew driving uses half a minute of each driver's counter, so the
+figures you pass are per driver (pass those of the driver with the smaller headroom) and the crew as a whole can
+drive twice the headroom before the limit is reported. `simulateEtd` counts from 0 on its own itinerary. A rest does not empty the counters; only passing
 Monday 00:00 UTC does. A leg's `exitState` carries the figures rolled to the week of its arrival, so chained legs
 report the same first moment as one whole route; a state given without figures stays without.
 `Simulator::weeklyLimitIn()`, `fixedWeekStart()` and `weekDrivingHeadroom()` are public, pure helpers.

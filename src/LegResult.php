@@ -52,10 +52,18 @@ final class LegResult
             stats: [
                 'total_driving_min' => 0,
                 'break_count' => 0,
+                'crew_change_count' => 0,
                 'ban_wait_count' => 0,
                 'daily_rest_count' => 0,
+                'weekly_rest_count' => 0,
                 'total_rest_min' => 0,
                 'driver_count' => $entryState->driverCount,
+                'final_block_remaining_min' => $entryState->driverCount < 2
+                    ? round($entryState->blockRemainingMin, 1)
+                    : null,
+                'final_daily_remaining_min' => round($entryState->driverCount < 2
+                    ? ($entryState->dailyRemainingMin ?? (float) Simulator::DAILY_DRIVING_NORMAL)
+                    : ($entryState->crewRemainingMin ?? (float) Simulator::CREW_MAX_DRIVING_MIN), 1),
                 'weekly_limit_at' => null,
                 'weekly_limit_kind' => null,
             ],

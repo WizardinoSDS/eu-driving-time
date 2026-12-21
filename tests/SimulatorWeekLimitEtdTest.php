@@ -17,7 +17,7 @@ class SimulatorWeekLimitEtdTest extends TestCase
     private const TZ = 'Europe/Bucharest';
 
     /**
-     * ETD, event types and the old stats, taken from the engine without the new keys.
+     * ETD, event types and the old stats (the keys added since are not in them), taken from the untouched engine.
      *
      * @var array<string, array{etd: string, types: string, stats: array<string, mixed>}>
      */
@@ -95,8 +95,10 @@ class SimulatorWeekLimitEtdTest extends TestCase
         $this->assertSame(self::GOLDEN[$key]['types'], implode(',', array_column($result['itinerary'], 'type')));
         $this->assertSame(
             self::GOLDEN[$key]['stats'],
-            array_diff_key($result['stats'], ['weekly_limit_at' => 1, 'weekly_limit_kind' => 1])
+            array_intersect_key($result['stats'], self::GOLDEN[$key]['stats'])
         );
+        $this->assertSame(0, $result['stats']['crew_change_count']);
+        $this->assertSame(0, $result['stats']['weekly_rest_count']);
         $this->assertArrayHasKey('weekly_limit_at', $result['stats']);
         $this->assertArrayHasKey('weekly_limit_kind', $result['stats']);
     }

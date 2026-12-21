@@ -233,8 +233,8 @@ final class DriverState
                 'driver_count' => 2,
                 'lastCoords' => $coords,
                 'crewProgramUntil' => $this->crewProgramUntil,
-                'weekDriven' => $this->weekDrivenMin ?? 0.0,
-                'lastWeekDriven' => $this->lastWeekDrivenMin ?? 0.0,
+                'weekDriven' => $this->weekDrivenMin,
+                'lastWeekDriven' => $this->lastWeekDrivenMin,
                 'weekStartTs' => $this->weekStartTs,
             ];
         }
@@ -252,8 +252,8 @@ final class DriverState
             'driver_count' => 1,
             'lastCoords' => $coords,
             'soloProgramUntil' => $this->soloProgramUntil,
-            'weekDriven' => $this->weekDrivenMin ?? 0.0,
-            'lastWeekDriven' => $this->lastWeekDrivenMin ?? 0.0,
+            'weekDriven' => $this->weekDrivenMin,
+            'lastWeekDriven' => $this->lastWeekDrivenMin,
             'weekStartTs' => $this->weekStartTs,
         ];
     }
@@ -451,7 +451,9 @@ final class DriverState
             dailyRemainingMin: isset($data['daily_remaining_min'])
                 ? (float) $data['daily_remaining_min']
                 : ($driverCount >= 2 ? null : (float) Simulator::DAILY_DRIVING_NORMAL),
-            crewRemainingMin: isset($data['crew_remaining_min']) ? (float) $data['crew_remaining_min'] : null,
+            crewRemainingMin: isset($data['crew_remaining_min'])
+                ? (float) $data['crew_remaining_min']
+                : ($driverCount >= 2 ? (float) Simulator::CREW_MAX_DRIVING_MIN : null),
             reducedRestCount: (int) ($data['reduced_rest_count'] ?? 0),
             weeklyDeadline: isset($data['weekly_deadline']) && $data['weekly_deadline'] !== null
                 ? Carbon::parse($data['weekly_deadline'])

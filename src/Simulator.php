@@ -166,7 +166,7 @@ class Simulator
             return [
                 'eta' => $now->copy(),
                 'itinerary' => [],
-                'stats' => $this->emptyStats($driverCount) + self::weeklyLimitStats(null),
+                'stats' => $this->emptyStats($driverCount, $initialBlockMinutes, $initialDailyMinutes) + self::weeklyLimitStats(null),
             ];
         }
 
@@ -564,7 +564,6 @@ class Simulator
             }
 
             $toDrive = $deltaMin;
-            $driveStart = $clock->copy();
 
             while ($toDrive > 0.0001) {
                 // Re-check bans (clock advances, so bans may activate/deactivate)
@@ -702,7 +701,7 @@ class Simulator
         $clock = $this->enforceWeeklyRest($clock, $weeklyDeadline, $weeklyRestMinutes, $itinerary, $state, $driverCount);
 
         // Merge consecutive drive segments for cleaner itinerary
-        $itinerary = $this->mergeConsecutiveDrives($itinerary, $driverCount);
+        $itinerary = $this->mergeConsecutiveDrives($itinerary);
 
         return [
             'clock' => $clock,
@@ -910,7 +909,7 @@ class Simulator
             return [
                 'etd' => $arrival->copy(),
                 'itinerary' => [],
-                'stats' => $this->emptyStats($driverCount) + self::weeklyLimitStats(null),
+                'stats' => $this->emptyStats($driverCount, $initialBlockMinutes, $initialDailyMinutes) + self::weeklyLimitStats(null),
             ];
         }
 
@@ -1040,7 +1039,7 @@ class Simulator
             }
         }
 
-        $itinerary = $this->mergeConsecutiveDrives(array_reverse($itinerary), $driverCount);
+        $itinerary = $this->mergeConsecutiveDrives(array_reverse($itinerary));
 
         $weekly = self::weeklyLimitIn(
             $itinerary,
@@ -1053,20 +1052,7 @@ class Simulator
         return [
             'etd' => $clock,
             'itinerary' => $itinerary,
-            'stats' => [
-                'total_driving_min' => $state['totalDrivenMin'],
-                'break_count' => $state['breakCount'],
-                'ban_wait_count' => $state['banWaitCount'],
-                'daily_rest_count' => $state['dailyRestCount'] ?? 0,
-                'total_rest_min' => $state['totalRestMin'],
-                'driver_count' => $driverCount,
-                'final_block_remaining_min' => $driverCount < 2
-                    ? round($state['blockRemaining'], 1)
-                    : null,
-                'final_daily_remaining_min' => $driverCount < 2
-                    ? round($state['dailyRemaining'], 1)
-                    : round($state['crewRemaining'], 1),
-            ] + self::weeklyLimitStats($weekly),
+            'stats' => $this->forwardStats($state, $driverCount) + self::weeklyLimitStats($weekly),
         ];
     }
 
@@ -1293,36 +1279,60 @@ class Simulator
                 $contiguous = $this->contiguousBanWaits($direction, $itinerary, $clock);
                 $totalWaitSec = (int) round($contiguous['minutes'] * 60) + $remainingWaitSec;
 
-                if ($totalWaitSec >= self::SMART_PAUSE_THRESHOLD_H * 3600) {
+                $isLongWait = $totalWaitSec >= self::SMART_PAUSE_THRESHOLD_H * 3600;
+                $reachesWeeklyDeadline = $direction === 'fwd' && $weeklyDeadline !== null
+                    && $targetEdge->timestamp >= $weeklyDeadline->timestamp;
+
+                if ($isLongWait || $reachesWeeklyDeadline) {
                     // Don't convert to rest if the driver ALREADY rested — avoid back-to-back rests.
                     // At a leg boundary the itinerary is empty, so $enteredRested carries the
-                    // "previous leg ended on a rest" signal across the split.
-                    $alreadyRested = $contiguous['before'] !== null
+                    // "previous leg ended on a rest" signal across the split. A wait that reaches the weekly
+                    // deadline is judged below, whatever its length and whether or not the driver rested.
+                    $alreadyRested = ! $isLongWait || ($contiguous['before'] !== null
                         ? $this->isRestEvent($contiguous['before'], $state)
-                        : $enteredRested;
+                        : $enteredRested);
 
-                    if (! $alreadyRested) {
-                        $totalWaitH = $totalWaitSec / 3600;
-                        $waitMin = (int) ceil($totalWaitSec / 60);
-                        $baseRestMin = $driverCount >= 2
-                            ? self::DAILY_REST_REDUCED
-                            : self::dailyRestFor($state['reducedRestCount']);
+                    $totalWaitH = $totalWaitSec / 3600;
+                    $waitMin = (int) ceil($totalWaitSec / 60);
+                    $baseRestMin = $driverCount >= 2
+                        ? self::DAILY_REST_REDUCED
+                        : self::dailyRestFor($state['reducedRestCount']);
 
-                        // Absorb the full ban into the rest — don't leave a residual ban_wait
-                        // Cap at configured weekly rest duration to avoid absurd rests
-                        $restMin = (int) min(max($baseRestMin, $waitMin), $weeklyRestMinutes);
+                    // Absorb the full ban into the rest — don't leave a residual ban_wait
+                    // Cap at configured weekly rest duration to avoid absurd rests
+                    $restMin = $alreadyRested
+                        ? (int) min($waitMin, $weeklyRestMinutes)
+                        : (int) min(max($baseRestMin, $waitMin), $weeklyRestMinutes);
 
-                        $restAnchor = $clock;
+                    $restAnchor = $clock;
+                    if ($contiguous['count'] > 0) {
+                        $firstWait = $itinerary[count($itinerary) - $contiguous['count']];
+                        $restAnchor = $direction === 'fwd' ? $firstWait['start'] : $firstWait['end'];
+                    }
+
+                    $restType = $restMin >= 1440 ? 'weekly_rest' : 'smart_daily_rest';
+                    $crossesWeeklyDeadline = $direction === 'fwd' && $weeklyDeadline !== null
+                        && $restAnchor->copy()->addMinutes($restMin)->greaterThanOrEqualTo($weeklyDeadline);
+
+                    // The weekly deadline falls in this rest or in the ban wait, however short and however the driver
+                    // got to it: the truck stands still anyway, so it is the weekly rest from its start, not a daily rest
+                    // or a wait followed by another weekly one (as at stops and at the daily rest in runForward()).
+                    // Forward only: the ETD has no weekly deadline.
+                    if ($restType === 'smart_daily_rest' && $crossesWeeklyDeadline) {
+                        $restMin = max($waitMin, $weeklyRestMinutes);
+                        $restType = 'weekly_rest';
+                    }
+
+                    if (! $alreadyRested || $crossesWeeklyDeadline) {
                         if ($contiguous['count'] > 0) {
                             $absorbed = array_splice($itinerary, -$contiguous['count']);
-                            $restAnchor = $direction === 'fwd' ? $absorbed[0]['start'] : $absorbed[0]['end'];
                             foreach ($absorbed as $wait) {
                                 $state['totalRestMin'] -= $wait['duration_min'];
                             }
                             $state['banWaitCount'] -= $contiguous['count'];
                         }
 
-                        if ($driverCount < 2 && $restMin < self::DAILY_REST_NORMAL) {
+                        if ($restType === 'smart_daily_rest' && $driverCount < 2 && $restMin < self::DAILY_REST_NORMAL) {
                             $this->countReducedRest($state);
                         }
 
@@ -1330,7 +1340,6 @@ class Simulator
                             ? $restAnchor->copy()->addMinutes($restMin)
                             : $restAnchor->copy()->subMinutes($restMin);
 
-                        $restType = $restMin >= 1440 ? 'weekly_rest' : 'smart_daily_rest';
                         $itinerary[] = [
                             'type' => $restType,
                             'start' => $direction === 'fwd' ? $restAnchor->copy() : $afterRest->copy(),
@@ -1353,7 +1362,7 @@ class Simulator
                             $state['dailyRestCount']++;
                         }
                         // Reset weekly deadline: 144h from the END of this rest
-                        if ($restMin >= 1440 && $weeklyDeadline !== null) {
+                        if ($restType === 'weekly_rest' && $weeklyDeadline !== null) {
                             $weeklyDeadline = $afterRest->copy()->addMinutes(self::WEEKLY_WORK_LIMIT_MIN);
                         }
 
@@ -1830,16 +1839,14 @@ class Simulator
         ];
     }
 
-    private function emptyStats(int $driverCount = 1): array
+    /**
+     * The stats when there is nothing to drive: the same keys as {@see forwardStats()}, with what was left at the start.
+     *
+     * @return array<string, mixed>
+     */
+    private function emptyStats(int $driverCount = 1, int $initialBlockMinutes = 270, int $initialDailyMinutes = 540): array
     {
-        return [
-            'total_driving_min' => 0,
-            'break_count' => 0,
-            'ban_wait_count' => 0,
-            'daily_rest_count' => 0,
-            'total_rest_min' => 0,
-            'driver_count' => $driverCount,
-        ];
+        return $this->forwardStats($this->initDriverState($driverCount, $initialBlockMinutes, $initialDailyMinutes), $driverCount);
     }
 
     /**
@@ -1850,7 +1857,7 @@ class Simulator
      *
      * The itinerary must be in chronological order: the backward walk of {@see simulateEtd()} reverses it first.
      */
-    private function mergeConsecutiveDrives(array $itinerary, int $driverCount = 1): array
+    private function mergeConsecutiveDrives(array $itinerary): array
     {
         if (count($itinerary) < 2) {
             return $itinerary;

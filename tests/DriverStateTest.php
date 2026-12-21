@@ -146,6 +146,18 @@ final class DriverStateTest extends TestCase
         $this->assertNull(DriverState::fresh(2)->dailyRemainingMin);
     }
 
+    public function test_an_empty_array_for_a_crew_has_the_whole_window_like_fresh(): void
+    {
+        $state = DriverState::fromArray(['driver_count' => 2]);
+
+        $this->assertSame((float) Simulator::CREW_MAX_DRIVING_MIN, $state->crewRemainingMin);
+        $this->assertSame(DriverState::fresh(2)->crewRemainingMin, $state->crewRemainingMin);
+        $this->assertSame(DriverState::fresh(2)->fingerprint(), $state->fingerprint());
+        $this->assertSame(DriverState::fresh(2)->toEngineState()['crewRemaining'], $state->toEngineState()['crewRemaining']);
+        $this->assertNull(DriverState::fromArray(['driver_count' => 1])->crewRemainingMin);
+        $this->assertSame(123.4, DriverState::fromArray(['driver_count' => 2, 'crew_remaining_min' => 123.4])->crewRemainingMin);
+    }
+
     public function test_from_array_keeps_the_day_it_is_given(): void
     {
         $this->assertSame(123.4, DriverState::fromArray(['driver_count' => 1, 'daily_remaining_min' => 123.4])->dailyRemainingMin);
@@ -216,14 +228,31 @@ final class DriverStateTest extends TestCase
         $this->assertSame([10.0, 20.0, 1784505600], [$crew->weekDrivenMin, $crew->lastWeekDrivenMin, $crew->weekStartTs]);
     }
 
-    public function test_without_figures_the_engine_state_has_zeros_and_an_empty_anchor(): void
+    public function test_without_figures_the_engine_state_stays_without_and_comes_back_the_same(): void
     {
         foreach ([1, 2] as $count) {
             $engine = DriverState::resuming($count, 100.0)->toEngineState();
 
-            $this->assertSame(0.0, $engine['weekDriven']);
-            $this->assertSame(0.0, $engine['lastWeekDriven']);
+            $this->assertArrayHasKey('weekDriven', $engine);
+            $this->assertNull($engine['weekDriven']);
+            $this->assertNull($engine['lastWeekDriven']);
             $this->assertNull($engine['weekStartTs']);
+
+            $back = DriverState::fromEngineState($engine, $count, Carbon::parse('2026-07-20 06:00:00'), 2700);
+            $this->assertNull($back->weekDrivenMin);
+            $this->assertNull($back->lastWeekDrivenMin);
+            $this->assertNull($back->weekStartTs);
+        }
+    }
+
+    public function test_the_week_figures_round_trip_through_the_engine_state_unchanged(): void
+    {
+        foreach ([1, 2] as $count) {
+            $state = DriverState::resuming($count, 100.0, weekDrivenMin: 0.0, lastWeekDrivenMin: 1800.0);
+            $back = DriverState::fromEngineState($state->toEngineState(), $count, Carbon::parse('2026-07-20 06:00:00'), 2700);
+
+            $this->assertSame(0.0, $back->weekDrivenMin);
+            $this->assertSame(1800.0, $back->lastWeekDrivenMin);
         }
     }
 
