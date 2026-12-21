@@ -123,4 +123,22 @@ class SimulatorStatsKeysTest extends TestCase
         $this->assertSame(100.0, $empty->stats['final_block_remaining_min']);
         $this->assertSame(250.0, $empty->stats['final_daily_remaining_min']);
     }
+
+    #[Test]
+    public function a_crew_with_nothing_to_drive_keeps_the_driving_minutes_it_was_given(): void
+    {
+        $sim = new Simulator;
+
+        $given = $sim->simulateEta([], 1, $this->at('08:00'), [], driverCount: 2, crewDriveMinutes: 600);
+        $this->assertSame(600.0, $given['stats']['final_daily_remaining_min']);
+
+        $tooMuch = $sim->simulateEta([], 1, $this->at('08:00'), [], driverCount: 2, crewDriveMinutes: 5000);
+        $this->assertSame((float) Simulator::CREW_MAX_DRIVING_MIN, $tooMuch['stats']['final_daily_remaining_min']);
+
+        $pastTheEnd = $sim->simulateEta($this->route(), 99, $this->at('08:00'), [], driverCount: 2, crewDriveMinutes: 600);
+        $this->assertSame(600.0, $pastTheEnd['stats']['final_daily_remaining_min']);
+
+        $solo = $sim->simulateEta([], 1, $this->at('08:00'), [], crewDriveMinutes: 600);
+        $this->assertSame((float) Simulator::DAILY_DRIVING_NORMAL, $solo['stats']['final_daily_remaining_min']);
+    }
 }

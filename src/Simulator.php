@@ -166,7 +166,7 @@ class Simulator
             return [
                 'eta' => $now->copy(),
                 'itinerary' => [],
-                'stats' => $this->emptyStats($driverCount, $initialBlockMinutes, $initialDailyMinutes) + self::weeklyLimitStats(null),
+                'stats' => $this->emptyStats($driverCount, $initialBlockMinutes, $initialDailyMinutes, $crewDriveMinutes) + self::weeklyLimitStats(null),
             ];
         }
 
@@ -319,7 +319,7 @@ class Simulator
      */
     private function sortedBySequence(array $points): array
     {
-        $sorted = array_values($points);
+        $sorted = $points;
         usort($sorted, fn (RoutePoint $a, RoutePoint $b): int => $a->sequence <=> $b->sequence);
 
         return $sorted;
@@ -407,6 +407,8 @@ class Simulator
      * @param  CarbonInterface|null  $workWeekStart  End of the driver's last weekly rest, when known
      * @param  CarbonInterface|null  $carriedDeadline  A deadline carried from a prior leg
      * @param  CarbonInterface|null  $restingSince  When the rest the driver is in right now began
+     * @param  array<string, mixed>  $state
+     * @param  array<int, array<string, mixed>>  $itinerary
      */
     private function initWeeklyRest(
         CarbonInterface &$clock,
@@ -589,7 +591,7 @@ class Simulator
                     $row->lat, $row->lng);
 
                 // If a tachograph limit stops us from driving, handle it
-                if ($maxChunk < 0.0001 && $toDrive > 0.0001) {
+                if ($maxChunk < 0.0001) {
                     // Figure out which limit is exhausted and insert the appropriate break/rest
 
                     // Crew out of driving time or out of program: the 9h rest comes before the driver swap.
@@ -648,11 +650,6 @@ class Simulator
                         continue;
                     }
                     // If we get here, maxChunk is 0 for another reason (ban cap?) — skip
-                    break;
-                }
-
-                // Guard against floating-point noise
-                if ($maxChunk < 0.0001) {
                     break;
                 }
 
@@ -763,6 +760,7 @@ class Simulator
      *
      * @param  list<array{after_sequence: int, minutes: int, type: string, stop_id?: int, stop_sequence?: int, until?: string, resets_crew?: bool, note?: string}>  $stopovers  Consumed in place (each handled stop is removed from the list)
      * @param  array<string, mixed>  $state
+     * @param  array<int, array<string, mixed>>  $itinerary
      */
     private function stopoversAt(
         RoutePoint $row,
@@ -959,7 +957,7 @@ class Simulator
                     $row->lat, $row->lng);
 
                 // If a tachograph limit stops us from driving, handle it
-                if ($maxChunk < 0.0001 && $toDrive > 0.0001) {
+                if ($maxChunk < 0.0001) {
                     // Crew out of driving time or out of program: the 9h rest comes before the swap, as in the forward walk ({@see crewProgramLeftBackwards()}).
                     if ($driverCount >= 2 && ($state['crewRemaining'] < 0.0001 || $programLeft < 0.0001)) {
                         $restMin = self::DAILY_REST_REDUCED;
@@ -1000,11 +998,6 @@ class Simulator
 
                         continue;
                     }
-                    break;
-                }
-
-                // Guard against floating-point noise
-                if ($maxChunk < 0.0001) {
                     break;
                 }
 
@@ -1194,6 +1187,8 @@ class Simulator
      *
      * @param  'fwd'|'bwd'  $direction
      * @param  array  $bansByCountry  Pre-computed bans indexed by country with start_ts/end_ts + Carbon refs
+     * @param  array<string, mixed>  $state
+     * @param  array<int, array<string, mixed>>  $itinerary
      */
     private function handleBans(
         string $direction,
@@ -1238,6 +1233,8 @@ class Simulator
      * @param  'fwd'|'bwd'  $direction
      * @param  array  $bansByCountry  Pre-computed bans indexed by country with start_ts/end_ts + Carbon refs
      * @return CarbonInterface|null The clock after the wait, or null when no ban holds it
+     * @param  array<string, mixed>  $state
+     * @param  array<int, array<string, mixed>>  $itinerary
      */
     private function resolveOneBan(
         string $direction,
@@ -1516,6 +1513,8 @@ class Simulator
      * Backward: break ends at clock, starts durationMin earlier.
      *
      * @param  'fwd'|'bwd'  $direction
+     * @param  array<string, mixed>  $state
+     * @param  array<int, array<string, mixed>>  $itinerary
      */
     private function insertBreak(
         string $direction,
@@ -1550,7 +1549,7 @@ class Simulator
         if ($lat === null || $lng === null) {
             return false;
         }
-        if (! isset($ban['bounding_box']) || $ban['bounding_box'] === null) {
+        if (! isset($ban['bounding_box'])) {
             return false;
         }
         $box = $ban['bounding_box'];
@@ -1564,6 +1563,8 @@ class Simulator
     /**
      * Insert weekly rest NOW (regardless of deadline) — used when the deadline
      * is imminent and a daily rest would be redundant.
+     * @param  array<string, mixed>  $state
+     * @param  array<int, array<string, mixed>>  $itinerary
      */
     private function weeklyRestNow(
         CarbonInterface $clock,
@@ -1598,6 +1599,8 @@ class Simulator
      * Resets the deadline for the next cycle (rest_end + 144h).
      *
      * @param  CarbonInterface  $deadline  By reference: the inserted rest moves it to its end + 144h, in the caller's variable
+     * @param  array<string, mixed>  $state
+     * @param  array<int, array<string, mixed>>  $itinerary
      */
     private function enforceWeeklyRest(
         CarbonInterface $clock,
@@ -1638,6 +1641,7 @@ class Simulator
 
     /**
      * Reset tachograph limits after a daily rest or smart pause.
+     * @param  array<string, mixed>  $state
      */
     private function resetTachographLimits(array &$state, int $driverCount): void
     {
@@ -1776,6 +1780,7 @@ class Simulator
      * - First 3 daily rests between weekly rests are 9h (reduced)
      * - After 3 reductions, switch to 11h (normal)
      * - Counter resets at weekly rest
+     * @param  array<string, mixed>  $state
      */
     private function dailyRestMinutes(array &$state): int
     {
@@ -1790,6 +1795,9 @@ class Simulator
 
     // ─── Private: Helpers ───────────────────────────────────────────
 
+    /**
+     * @return array<string, mixed>
+     */
     private function initDriverState(int $driverCount, int $initialBlockMinutes = 270, int $initialDailyMinutes = 540): array
     {
         $blockMin = max(1, min($initialBlockMinutes, self::DRIVING_BLOCK_MIN));
@@ -1840,13 +1848,20 @@ class Simulator
     }
 
     /**
-     * The stats when there is nothing to drive: the same keys as {@see forwardStats()}, with what was left at the start.
+     * The stats when there is nothing to drive: the same keys as {@see forwardStats()}, with what was left at the start
+     * (for a crew also the driving minutes the caller passed, capped as in {@see simulateEta()}).
      *
      * @return array<string, mixed>
      */
-    private function emptyStats(int $driverCount = 1, int $initialBlockMinutes = 270, int $initialDailyMinutes = 540): array
+    private function emptyStats(int $driverCount = 1, int $initialBlockMinutes = 270, int $initialDailyMinutes = 540, ?int $crewDriveMinutes = null): array
     {
-        return $this->forwardStats($this->initDriverState($driverCount, $initialBlockMinutes, $initialDailyMinutes), $driverCount);
+        $state = $this->initDriverState($driverCount, $initialBlockMinutes, $initialDailyMinutes);
+
+        if ($driverCount >= 2 && $crewDriveMinutes !== null) {
+            $state['crewRemaining'] = max(0, min($crewDriveMinutes, self::CREW_MAX_DRIVING_MIN));
+        }
+
+        return $this->forwardStats($state, $driverCount);
     }
 
     /**
@@ -1913,7 +1928,7 @@ class Simulator
      * under 3 seconds, is first merged into one whole drive; measured before, it would have vanished into its
      * neighbour. The itinerary comes in chronological order.
      *
-     * @param  list<array<string, mixed>>  $itinerary
+     * @param  array<int, array<string, mixed>>  $itinerary
      * @return list<array<string, mixed>>
      */
     private function absorbTinyDrives(array $itinerary): array

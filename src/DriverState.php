@@ -455,7 +455,7 @@ final class DriverState
                 ? (float) $data['crew_remaining_min']
                 : ($driverCount >= 2 ? (float) Simulator::CREW_MAX_DRIVING_MIN : null),
             reducedRestCount: (int) ($data['reduced_rest_count'] ?? 0),
-            weeklyDeadline: isset($data['weekly_deadline']) && $data['weekly_deadline'] !== null
+            weeklyDeadline: isset($data['weekly_deadline'])
                 ? Carbon::parse($data['weekly_deadline'])
                 : null,
             weeklyRestMinutes: (int) ($data['weekly_rest_minutes'] ?? 2700),
